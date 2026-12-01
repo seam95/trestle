@@ -1,0 +1,232 @@
+[
+  {
+    "version": "0.2.2",
+    "date": "2026-11-30",
+    "title": "Edit sent messages and branch",
+    "intro": null,
+    "app": {
+      "new": [
+        "**Edit a sent message.** Change an earlier user message and send it again from its branch point. The timeline marks branch points, a branch switch reloads the transcript, and `/fork` starts from the branch leaf. `/clone` is an alias.",
+        "**Side chats and subagents in tabs.** On web and desktop, `/btw` opens its own tab with an independent composer. Subagent and read-only child transcripts open in the same panel area. Switching sessions saves and restores each session's panel view, and closing a `/btw` tab ends its fork.",
+        "**A subagent keeps taking work.** The parent gets `Agent`, `subagent_result`, `subagent_send`, `subagent_list` and `subagent_stop`. A running subagent accepts a steer or a queued message, a finished one takes another task, and a list shows the newest runs.",
+        "**A subagent can work in its own folder.** `Agent` accepts `isolation: \"worktree\"`. A clean checkout is removed when the run ends, while changes, commits and ignored files keep it, and a resumed run reuses it.",
+        "**A subagent can start from the parent's branch.** `Agent` accepts `context: \"fork\"`. The child copies the parent branch at the dispatch point, and its detail view shows only what follows.",
+        "**Roles belong to a scope.** The global Roles page manages user roles, and project roles move to the project's Capability tab. A built-in role that a file overrides shows as one card with a chip, and Restore deletes the override.",
+        "**Thinking level sits in the model menu.** The level text opens the model menu, and a slider at the bottom sets the level for that send.",
+        "**The sidebar marks what a session holds.** A pencil shows unsent composer input, a robot icon marks running subagents, a three-bar wave marks a running turn, and the row pin sits before archive.",
+        "**Pinned means one place.** A pinned session shows in Pinned and no longer under its project. A pin on the row writes the same list as the command palette.",
+        "**Subsessions open by default.** The sidebar now stores the parents the user closed instead of the ones they opened.",
+        "**Background commands survive a reload.** After a reconnect, the strip shows the command again, a tool card shows its log, and Stop waits for the host terminal state."
+      ],
+      "improvements": [
+        "A folded turn ends with \"model worked for X min X sec\" instead of counters for commands, files, forms, pages and notices.",
+        "Settings merges related pages into tabs. Appearance, General, Chat, Sessions, Voice and Git keep their controls in tabs, and a bookmark saved before the merge opens the right tab.",
+        "Delegation starts a background run by default. A foreground run is for a next action that needs the result with nothing else useful to do.",
+        "A role change no longer invalidates the cached prompt prefix, because the catalog travels as a hidden message instead of the system prompt.",
+        "Deleting an archived session and its subsessions takes one step, without a second prompt.",
+        "A subsession reports its first finished task once to the parent, with status, excerpt, ids and worktree branch."
+      ],
+      "fixes": [
+        "Chat: Stop followed by send no longer leaves the same message twice.",
+        "Chat: A pasted text attachment reaches the model and returns as a chip.",
+        "Chat: A turn interrupted with Stop shows a stopped state instead of a failed send.",
+        "Chat: Session references survive in a sent message and after a reload.",
+        "Chat: A single choice question answers on the pick, and a preselected option still waits for a click.",
+        "Chat: The message edit box keeps the composer's height.",
+        "Chat: The Tasks panel follows `TodoWrite` calls in the transcript.",
+        "Sessions: Opening a session clears its unread mark, and running sessions sort to the top of the list.",
+        "Settings: A stored auto cleanup that deleted sessions, or acted on archived ones, starts turned off.",
+        "Sidebar: Search holds \"No results\" until every source settles empty."
+      ],
+      "sdk": [
+        "Roles: `agents.remove` deletes a user or project role file after comparing the content hash the editor read.",
+        "Sessions: `session.updateMetadata` patches a session with `expectedMetadata` and reports a conflict, and `session.metadataChanged` announces the result.",
+        "Sessions: `session.prompt` accepts `expectedLeafId`, so a send is refused when the branch moved since the user started typing.",
+        "Todos: `session.todosAdd` and `session.todosRemove` are gone. The model writes the list through `TodoWrite`."
+      ],
+      "misc": [
+        "The VS Code extension runtime is removed. VS Code theme imports, external editor launches and legacy data reads stay.",
+        "The README is split into English and Chinese."
+      ]
+    },
+    "vscode": null
+  },
+  {
+    "version": "0.2.1",
+    "date": "2026-11-25",
+    "title": "Subagents move in next door",
+    "intro": null,
+    "app": {
+      "new": [
+        "**Pages the agent draws:** The agent can put an interactive page in the chat, either HTML or a set of UI blocks with forms and decision cards. The page follows the theme, shows local images, opens full screen and can be downloaded. It can wait for your answer, or ask later while the turn keeps running.",
+        "**Subagents and subsessions:** Delegated work can run as a subagent with its own execution record, or as a subsession that sits under its parent in the sidebar and takes messages like a chat. A finished subagent can turn into a session you continue.",
+        "Subagents: Each transcript opens in its own read-only tab beside your session tabs, and several can stay open.",
+        "Roles: A Roles page in Settings keeps reusable names, descriptions, models and prompts for subagents and subsessions.",
+        "Git: The log graph has a search bar with branch, author, file path, date and merge filters. A chosen branch keeps the graph lanes, and matches stand out in the list.",
+        "Projects: A project's Capability tab holds its skills, MCP servers and prompt templates. A resource turned off globally says so in the project, and its switch waits for the global one.",
+        "Chat: A session waiting for an answer shows a question mark in the sidebar, the header and the phone list, and a toast opens it.",
+        "Header: A session shows whether it works in the project folder or a worktree, with its branch.",
+        "Desktop: Settings → General has Renderer diagnostics on the local desktop: continuous recording, automatic heap snapshots behind their own confirmation, a manual full snapshot, and a button that opens the folder."
+      ],
+      "improvements": [
+        "Work details has Compact, Standard and Detailed modes, with Standard as the default, and the separate collapse timing and folded reply switches are gone. A finished turn folds into one summary that counts its replies, forms, pages, notices and subagent calls, and each work group opens on its own.",
+        "Chat: The status row shows the running action's time after 10 seconds, then the turn's time.",
+        "Chat: The context sources list opens its skills and MCP servers from the counts.",
+        "Chat: Write, edit and patch rows show the diff count Pi reported, and a changed-file row opens the file from anywhere in the row.",
+        "Chat: The composer reads the model and thinking level from the session, so a reload or another window shows the same choice.",
+        "Sessions: A delete dialog lists the subsessions that go with the session, and confirms again if the list changed before anything is deleted.",
+        "Settings: The General page keeps only the controls that still apply. The desktop password and LAN controls moved to External Tunnel.",
+        "Skills: The import list marks candidates that would land in the same folder, so a skipped duplicate is visible before the import.",
+        "Git: Filter changes wait for a pause in typing, and a failed filtered request keeps the last page and offers Retry.",
+        "Desktop: A stalled window now records the JavaScript stack of the app's own scripts with the system sample. The log holds file names and line numbers only."
+      ],
+      "fixes": [
+        "Chat: A message sent while the agent was working could fail and make the running turn look idle. A queued message now steers the turn it was queued for.",
+        "Chat: An attachment stays with the part of the message where it was sent when the work above it folds.",
+        "Chat: Folding a turn no longer hides its replies.",
+        "Chat: A message sent from the queue leaves the queue.",
+        "Settings: Opening Settings no longer starts a read loop that could freeze the window.",
+        "Sessions: The delete toast no longer counts a subsession twice, and a retry reports what it finished.",
+        "Skills: Import from other tools finds skills in linked folders, and says so when a scan finds folders but no skills.",
+        "Chat: A question form closes when the session no longer waits on it, and its toast opens the right session.",
+        "Git: Filters and paging stay consistent while the graph search changes, including after a repository switch.",
+        "Chat: Opening a file from history resolves it in the session's folder.",
+        "Chat: A very large write no longer stalls the server while it measures the diff.",
+        "Subagents: A background subagent's report reaches the parent, and a delivered report is not sent again.",
+        "Settings: Turning a skill off globally no longer changes the project's skill tab.",
+        "Chat: Focus returns to the chat after Settings closes."
+      ],
+      "sdk": [
+        "Roles: `agents.list` and `agents.save` read and edit role files. A save carries the content hash it read, so a file that changed on disk is refused.",
+        "Subagents: `subagent.result`, `subagent.resume` and `subagent.promote` read one execution's report, start another execution with the saved role, and turn a settled subagent into a session.",
+        "Sessions: `session.previewDelete`, `session.confirmDelete`, `session.retryDeleteBatch` and `session.cancelDeleteBatch` delete a session and its subsessions against the scope the host previews.",
+        "Render: `render.laterList`, `render.laterAnswer` and the `render.laterChanged` channel handle a page that asks for an answer after its turn ended.",
+        "MCP: `mcp.setServerEnabled` takes a scope, and `mcp.status` reports `globalEnabled`."
+      ],
+      "misc": [
+        "Desktop: The macOS menu bar item is always shown and no longer animates, and its setting is gone."
+      ]
+    },
+    "vscode": null
+  },
+  {
+    "version": "0.2.0",
+    "date": "2026-11-24",
+    "title": "Find the chat, follow the plan",
+    "intro": "Search now covers conversations, including archived chats and subagent transcripts, and Mod+F finds text inside the open chat. The agent keeps a todo plan for each session, and the work status card shows it while the work runs.",
+    "app": {
+      "new": [
+        "**Search:** A search button beside the work status control searches file names and conversations, archived chats and subagent transcripts included, and opens a hit in its session. Mod+P opens the same palette.",
+        "Search inside a chat: Mod+F finds text in the open conversation and steps between matches.",
+        "**Session plans:** The agent keeps a todo plan for each session, with groups, progress, notes, artifacts and a summary. The work status card shows it, and you can add or remove your own items there.",
+        "**Settings pages:** Skills, MCP servers and plugins have their own pages in the sidebar, with search and the same layout on a phone. Project trust moved to the project page.",
+        "Skills: The page lists built-in, user, project and alias skills with their scope, switches them on or off, and edits or previews their Markdown. Prompt templates have a tab with the same actions.",
+        "Skills import: A scan finds skills in Claude Code and its plugins, Codex, Copilot, Gemini and `.agents` folders. Pick a user or project target; the result reports imported, skipped and failed entries.",
+        "MCP: Edit a server on its page without losing fields the form does not show, and sign in without leaving it. Test one saved server with a time limit, or start from an offline preset.",
+        "MCP import: Scan Claude Desktop, Claude Code, Cursor, Codex or OpenCode configs, or paste JSON. The preview marks credentials, command substitution and plain HTTP before anything is written.",
+        "Plugins: The page lists packages with their extensions, installs, updates or removes them per scope, and shows when an update is available.",
+        "Chat: Completed replies carry a fork action that copies the conversation up to that reply into a new session, with an editable title.",
+        "Chat: A subagent started by the Agent tool keeps its transcript, which opens from the work status card or its tool row after a restart.",
+        "Chat: A completed turn ends with a card listing the files it changed and their line totals. Each row opens the diff, or the file itself.",
+        "Chat: Code Mode is a built-in tool, and the calls it makes appear inside its row with their own duration and errors.",
+        "Chat: The composer footer names the permission mode; click it to pick another.",
+        "Chat: The work status card shows where the context came from and how many tokens the session used.",
+        "Chat: Knowledge results open as cards with notes, todos and plans, and a plan opens in the panel from its card.",
+        "Settings: Pi controls for per-model thinking levels, compaction limits, steering and follow-up delivery, provider transport and retries, Code Mode, the shell path and the npm command.",
+        "Sessions: The first message becomes the session title immediately, and a model-written title replaces it during the first turn. A manual rename wins.",
+        "Sidebar: Worktree sessions appear in their project's list with a worktree mark before the title.",
+        "Sidebar: Archive and Scheduled tasks sit in their own block above the session list.",
+        "Chat: Collapse timing and folded replies are settings: choose when an answer folds away, and whether only the final answer stays visible."
+      ],
+      "improvements": [
+        "The app uses a larger type scale and a new icon set on every layout, from desktop to the phone PWA.",
+        "Settings pages share one layout, so cards, controls and headings line up across Providers, Behavior, Skills, MCP and Plugins.",
+        "MCP editing keeps arguments and project-only overrides the form does not show, closes the sign-in dialog when it finishes, and shows the host's reason when an install fails.",
+        "Toasts appear at the top center of the chat column and stay centered when the sidebar resizes.",
+        "The sidebar project row and its actions are larger, and a session's activity mark sits where its chevron was.",
+        "Skills load in the order the Skills page lists them, and another client's change shows up after a reconnect."
+      ],
+      "fixes": [
+        "Archived sessions and read state survive a restart. Archived chats no longer return to the active list, and read chats no longer turn unread.",
+        "The sidebar's elapsed timer continues after a reconnect.",
+        "A bash tool call shows its command, duration and output.",
+        "The user's message bubble sits at the right edge of the column.",
+        "A single-paragraph reasoning block renders while it streams.",
+        "A failed settings save reports the error and leaves the controls usable. A settings file with one unknown field no longer breaks every read and write.",
+        "Archive search no longer republishes forever, and a directory it cannot read comes back as partial results.",
+        "The global AGENTS.md editor on the Behavior page reads and writes the file.",
+        "Turning a tool setting off and on again restores the tools it removed."
+      ],
+      "sdk": [
+        "Knowledge tools: every `pialo_knowledge` result is one envelope, `{ ok, action, data }` or `{ ok: false, action, error }`. A new `show` action opens a plan in every connected window.",
+        "Host settings: `host.piSettingsGet` and `host.piSettingsSet` read and write the Pi settings file, and `host.piSettingsChanged` announces a write.",
+        "Sessions: `session.fork` takes `directory` and `title`, attaches a historical session, and refuses a branch that ends in an unanswered tool call.",
+        "Catalog: `catalog.changed` tells clients that skills or prompt templates changed."
+      ],
+      "misc": [
+        "**Themes:** Six palettes stay built in: Pialo, Dracula, GitHub, JetBrains, Mono Plus and Vercel. A saved theme that is no longer built in falls back to Pialo.",
+        "The app icon is a cool grey-blue ribbon, and the macOS menu bar uses a single-colour mark.",
+        "The anonymous usage report option is gone, and the update check no longer sends an install id."
+      ]
+    },
+    "vscode": null
+  },
+  {
+    "version": "0.1.2",
+    "date": "2026-11-23",
+    "title": "Slash finds skills, defaults live on the host",
+    "intro": "Typing `/` now searches Pialo commands and Pi skills in one menu. The default model is saved in the Pi settings file on the host, so it applies to scheduled tasks and to sessions opened elsewhere.",
+    "app": {
+      "new": [
+        "**Skills join the slash menu.** Type `/` to search commands and the skills the project offers. Each row carries a label on the right: `Pialo`, `Pi`, `Extension`, `Prompt` or `Skill`. Typing `/debug` finds both the `/debug` command and `/skill:systematic-debugging`.",
+        "**`/skill:` calls a skill by name.** At the start of a message it calls the skill, the way Pi does. In the middle of a message it refers to the skill, and one message can refer to several.",
+        "**Session archive has its own routes.** Archiving and restoring sessions now go through the host, and each change is announced after the file on disk is updated.",
+        "**Edits to `models.json` and `settings.json` apply while Pialo runs.** The host watches the Pi agent directory and refreshes models and settings after a change. A malformed file is skipped."
+      ],
+      "improvements": [
+        "The default model and thinking level are saved in the Pi settings file on the host. The Settings page reports when the file cannot be read or written.",
+        "A failed write leaves the previous default in place. Writes queue one behind the other, so two quick changes cannot interleave."
+      ],
+      "fixes": [
+        "Archived sessions survive a move to another project. The archive keys entries by session id and ignores the directory.",
+        "When some sessions in a batch fail to archive, the ones that succeeded stay archived and the response lists the ids that failed."
+      ],
+      "misc": [
+        "`$skill-name` and its variants still work in old drafts and history. `$` no longer opens a separate skill menu."
+      ]
+    },
+    "vscode": null
+  },
+  {
+    "version": "0.1.0",
+    "date": "2026-11-22",
+    "title": "Pialo starts here",
+    "intro": "Pialo keeps the existing workbench and replaces its agent kernel with Pi. This is the first Pialo release.",
+    "app": {
+      "new": [
+        "**Pi runs in-process.** The agent kernel is `@earendil-works/pi-coding-agent`, hosted inside the Pialo server: there is no separate agent server to install, start or upgrade.",
+        "**Sessions are Pi sessions.** Transcripts, compaction, token and cost accounting and the session tree come from Pi, and the same `~/.pi/agent/sessions` JSONL files open in the terminal `pi` CLI.",
+        "**Providers and models are set up in Settings.** Sign in to a provider, add a custom endpoint, and tune model context windows and fallbacks.",
+        "**MCP servers have a settings page.** Trust a project, sign in to an OAuth server, grant or revoke tools, restart a server and read its log.",
+        "**Skills and packages are managed in Settings.** Inspect what a project trusts under `.pi/`, confirm alias skills, and install, enable, disable or remove packages.",
+        "**Chat renders Pi tool calls.** Shell, subagent, patch, image and rendered-page output has dedicated rows with live status, diffs and expandable detail.",
+        "**Messages can be steered or queued.** Send a follow-up while an answer streams, queue it for the next turn, or interrupt and keep the queue.",
+        "**Attachments stay bounded.** Images are resized and compressed before sending, and per-image and per-request budgets are enforced.",
+        "**The workbench is intact.** Git status, branches, worktrees, diffs, file editing and search, the terminal, project knowledge (notes, todos, plans), scheduled tasks and dictation keep working.",
+        "**Remote access is opt-in.** Pair a device over the home network, use a tunnel, or point Pialo at your own relay; nothing leaves the machine until it is configured."
+      ],
+      "improvements": [
+        "Desktop: the app ships one server, so there is no bundled agent CLI to keep in sync.",
+        "Reconnects are safe: a replayed request returns its retained result instead of running twice, and the UI rehydrates authoritative state when the result is gone.",
+        "Large payloads are bounded: frames are capped at 16 MiB, a slow consumer is disconnected instead of stalling healthy ones, and tool `structuredContent` stays out of the UI path.",
+        "Web and desktop share one UI and one contracts package, so a change lands in both runtimes."
+      ],
+      "fixes": [],
+      "misc": [
+        "The desktop app is `dev.pialo.desktop` with `pialo://` links; host data lives in `~/.config/pialo` and project data in `.pialo/`.",
+        "This is a clean start: earlier app settings and agent sessions are not migrated."
+      ]
+    },
+    "vscode": null
+  }
+]

@@ -1,0 +1,185 @@
+import React from 'react';
+import { Header } from './Header';
+import { Sidebar } from './Sidebar';
+import { SidebarTopBar } from './SidebarTopBar';
+import { useSidebarPeek } from './useSidebarPeek';
+import { useLayoutAnimationMs } from '@/hooks/useLayoutAnimationMs';
+import { useContextPanelSessionSync } from '@/hooks/useContextPanelSession';
+import { TitlebarLeftControls } from './TitlebarLeftControls';
+import { ContextPanel } from './ContextPanel';
+import { ContextSurfacePanes } from './ContextSurfacePanes';
+import { ZoneDropOverlay } from './ZoneDropOverlay';
+import { ZoneFitArbiter } from './ZoneFitArbiter';
+import { followZonePlacementOfOtherWindows } from './zoneSync';
+import { ContextPanelRail } from './ContextPanelRail';
+import { ErrorBoundary } from '../ui/ErrorBoundary';
+import { SessionSidebar } from '@/components/session/SessionSidebar';
+import { SessionDialogs } from '@/components/session/SessionDialogs';
+import { DiffWorkerProvider } from '@/contexts/DiffWorkerProvider';
+import { ProjectActionsProvider } from './ProjectActionsProvider';
+
+import { useUIStore } from '@/stores/useUIStore';
+import { useSessionUIStore } from '@/sync/session-ui-store';
+import { useUpdatePolling } from '@/hooks/useUpdatePolling';
+import { useTerminalSessionKeepalive } from '@/hooks/useTerminalSessionKeepalive';
+import { useDeviceInfo } from '@/lib/device';
+import { cn } from '@/lib/utils';
+import { useOnDemandComponent } from '@/hooks/useOnDemandComponent';
+import { usePaletteShortcuts } from '@/hooks/usePaletteShortcuts';
+import { useSessionListSync } from '@/components/session/sidebar/list/useSessionListSync';
+import { setChatCovered } from './rightSlot';
+
+import { ChatView } from '@/components/views/ChatView';
+import { DiagnosticDialogAvailableContext } from '@/lib/diagnostics/dialog-availability';
+import { registerCloseTabTarget } from '@/lib/closeTabTarget';
+
+const loadSettingsWindow = () => import('@/components/views/SettingsWindow').then(m => m.SettingsWindow);
+
+const MotionTuningPanel = import.meta.env.DEV ? React.lazy(() => import('@/components/dev/MotionTuningPanel')) : null;
+
+const loadCommandPalette = () => import('../ui/CommandPalette').then((m) => m.CommandPalette);
+const loadHelpDialog = () => import('../ui/HelpDialog').then((m) => m.HelpDialog);
+const loadProjectActionsDialog = () => import('./ProjectActionsDialog').then((m) => m.ProjectActionsDialog);
+const loadScheduledTasksDialog = () => import('@/components/session/ScheduledTasksDialog').then((m) => m.ScheduledTasksDialog);
+const loadArchiveView = () => import('@/components/views/ArchiveView').then((m) => m.ArchiveView);
+const loadWorktreesView = () => import('@/components/views/WorktreesView').then((m) => m.WorktreesView);
+
+const closeMainSurfaces = () => useUIStore.getState().closeMainSurfaces();
+
+const OnDemand: React.FC<{
+    needed: boolean;
+    load: () => Promise<React.ComponentType>;
+    onFailure: () => void;
+}> = ({ needed, load, onFailure }) => {
+    const Component = useOnDemandComponent(needed, load, onFailure);
+    return Component ? <Component /> : null;
+};
+
+const LeftSidebar = React.memo<{ isMobile: boolean }>(({ isMobile }) => {
+    const isSidebarOpen = useUIStore((state) => state.isSidebarOpen);
+    const peek = useSidebarPeek({ enabled: !isSidebarOpen && !isMobile, layoutAnimationMs: useLayoutAnimationMs() });
+    const [listControlsSlot, setListControlsSlot] = React.useState<HTMLDivElement | null>(null);
+    return (
+        <Sidebar
+            isOpen={isSidebarOpen}
+            isMobile={isMobile}
+            className="border-border"
+            topBar={<SidebarTopBar actionsSlotRef={setListControlsSlot} />}
+            peek={peek}
+        >
+            <SessionSidebar isVisible={isSidebarOpen || peek.state !== false} listControlsSlot={listControlsSlot} />
+        </Sidebar>
+    );
+});
+LeftSidebar.displayName = 'LeftSidebar';
+
+export const MainLayout: React.FC = () => {
+    useContextPanelSessionSync();
+    useSessionListSync();
+    usePaletteShortcuts();
+    useTerminalSessionKeepalive();
+    const setIsMobile = useUIStore((state) => state.setIsMobile);
+    const isSettingsDialogOpen = useUIStore((state) => state.isSettingsDialogOpen);
+    const setSettingsDialogOpen = useUIStore((state) => state.setSettingsDialogOpen);
+    const SettingsWindow = useOnDemandComponent(isSettingsDialogOpen, loadSettingsWindow, () => setSettingsDialogOpen(false));
+    const isScheduledTasksPageOpen = useUIStore((state) => state.isScheduledTasksDialogOpen);
+    const isArchivePageOpen = useUIStore((state) => state.isArchivePageOpen);
+    const worktreesPageProjectId = useUIStore((state) => state.worktreesPageProjectId);
+    const isCommandPaletteOpen = useUIStore((state) => state.isCommandPaletteOpen);
+    const isHelpDialogOpen = useUIStore((state) => state.isHelpDialogOpen);
+    const isProjectActionsDialogOpen = useUIStore((state) => state.isProjectActionsDialogOpen);
+    React.useEffect(() => followZonePlacementOfOtherWindows(), []);
+    const isSurfacePageOpen = isScheduledTasksPageOpen || isArchivePageOpen || Boolean(worktreesPageProjectId);
+    const mainRef = React.useRef<HTMLElement | null>(null);
+    React.useEffect(() => {
+        if (!isSurfacePageOpen) return;
+        return registerCloseTabTarget(() => useUIStore.getState().closeMainSurfaces(), mainRef, 1);
+    }, [isSurfacePageOpen]);
+    React.useLayoutEffect(() => {
+        setChatCovered(isSurfacePageOpen);
+    }, [isSurfacePageOpen]);
+    React.useEffect(() => () => setChatCovered(false), []);
+
+    React.useEffect(() => {
+        const closeSurfacePages = () => useUIStore.getState().closeMainSurfaces();
+        const unsubscribeSession = useSessionUIStore.subscribe((state, prev) => {
+            const sessionSelected = Boolean(state.currentSessionId) && state.currentSessionId !== prev.currentSessionId;
+            const draftOpened = Boolean(state.newSessionDraft?.open) && state.newSessionDraft !== prev.newSessionDraft;
+            if (sessionSelected || draftOpened) closeSurfacePages();
+        });
+        return () => {
+            unsubscribeSession();
+        };
+    }, []);
+    const { isMobile } = useDeviceInfo();
+
+    useUpdatePolling();
+
+    React.useEffect(() => {
+        const previous = useUIStore.getState().isMobile;
+        if (previous !== isMobile) {
+            setIsMobile(isMobile);
+        }
+    }, [isMobile, setIsMobile]);
+
+    return (
+        <DiagnosticDialogAvailableContext.Provider value><DiffWorkerProvider>
+            <ProjectActionsProvider>
+            <div
+                data-page-scroll-lock="true"
+                className="main-content-safe-area relative flex h-[100dvh] bg-background"
+            >
+                <OnDemand needed={isCommandPaletteOpen} load={loadCommandPalette} onFailure={() => useUIStore.getState().setCommandPaletteOpen(false)} />
+                <OnDemand needed={isHelpDialogOpen} load={loadHelpDialog} onFailure={() => useUIStore.getState().setHelpDialogOpen(false)} />
+                <OnDemand needed={isProjectActionsDialogOpen} load={loadProjectActionsDialog} onFailure={() => useUIStore.getState().setProjectActionsDialogOpen(false)} />
+                <SessionDialogs />
+
+                <TitlebarLeftControls />
+                <div className="flex flex-1 overflow-hidden" data-page-scroll-lock="true">
+                    <LeftSidebar isMobile={isMobile} />
+                    <div className="relative flex flex-1 min-w-0 flex-col overflow-hidden bg-background" data-page-scroll-lock="true">
+                        <Header />
+                        <div className="relative flex flex-1 min-h-0 overflow-hidden bg-background" data-page-scroll-lock="true">
+                            <div className="relative flex flex-1 min-w-0 flex-col overflow-hidden bg-background" data-page-scroll-lock="true">
+                                <div className="relative flex flex-1 min-h-0 overflow-hidden" data-page-scroll-lock="true" data-workspace-row="true">
+                                    <ContextPanel zone="left" />
+                                    <div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden" data-page-scroll-lock="true" data-chat-area="true">
+                                        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-workspace-chat="true">
+                                        <main ref={mainRef} className="min-h-0 flex-1 overflow-hidden bg-background relative" data-page-scroll-lock="true">
+                                            <div className={cn('absolute inset-0', isSurfacePageOpen && 'invisible')}>
+                                                <ErrorBoundary><ChatView active={!isSettingsDialogOpen && !isSurfacePageOpen} /></ErrorBoundary>
+                                            </div>
+                                            <ErrorBoundary><OnDemand needed={isScheduledTasksPageOpen} load={loadScheduledTasksDialog} onFailure={closeMainSurfaces} /></ErrorBoundary>
+                                            <ErrorBoundary><OnDemand needed={isArchivePageOpen} load={loadArchiveView} onFailure={closeMainSurfaces} /></ErrorBoundary>
+                                            <ErrorBoundary><OnDemand needed={Boolean(worktreesPageProjectId)} load={loadWorktreesView} onFailure={closeMainSurfaces} /></ErrorBoundary>
+                                        </main>
+                                        <ContextPanel zone="bottom" />
+                                        </div>
+                                        <ContextPanel zone="right" />
+                                        <ContextSurfacePanes />
+                                        <ZoneDropOverlay />
+                                        <ZoneFitArbiter />
+                                    </div>
+                                </div>
+                            </div>
+                            <div data-page-scroll-lock="true">
+                                <ErrorBoundary><ContextPanelRail /></ErrorBoundary>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {SettingsWindow ? (
+                    <SettingsWindow
+                        open={isSettingsDialogOpen}
+                        onOpenChange={setSettingsDialogOpen}
+                    />
+                ) : null}
+                {MotionTuningPanel ? (
+                    <React.Suspense fallback={null}><MotionTuningPanel /></React.Suspense>
+                ) : null}
+            </div>
+            </ProjectActionsProvider>
+        </DiffWorkerProvider></DiagnosticDialogAvailableContext.Provider>
+    );
+};

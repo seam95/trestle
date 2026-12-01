@@ -1,0 +1,318 @@
+import React from 'react';
+import type { Session } from '@/lib/pi/model';
+import type { WorktreeMetadata } from '@/types/worktree';
+import type { SessionGroup, SessionNode } from '../types';
+import {
+  dedupeSessionsById,
+  normalizePath,
+  resolveWorktreeGroupLabel,
+} from '../utils';
+import { getArchivedScopeKey } from '@/lib/sessionFolders/folderScopes';
+import { getSessionLifecycleOrderValue } from '@/sync/session-ordering';
+import { formatDirectoryName, formatPathForDisplay } from '@/lib/utils';
+import { useI18n } from '@/lib/i18n';
+import { resolveGlobalSessionDirectory } from '@/stores/useGlobalSessionsStore';
+import { getWorktreeFirstSeenAt } from './worktreeFirstSeen';
+import { buildProjectWorktreeIndex, findPrefixWorktreeEntry } from '../worktreeIndex';
+import { resolveSessionNestingParentId } from '@/lib/sessionWorkLineage';
+
+type Args = {
+  homeDirectory: string | null;
+  worktreeMetadata: Map<string, WorktreeMetadata>;
+  pinnedSessionIds: Set<string>;
+  sessionOrderRanks: ReadonlyMap<string, number>;
+  gitBranches: Map<string, string | null>;
+  sessionById: ReadonlyMap<string, Session>;
+  childrenMap: ReadonlyMap<string, readonly Session[]>;
+  nestedSessionIds: ReadonlySet<string>;
+  sessionOwners?: ReadonlyMap<string, { scopeDirectory: string }>;
+};
+
+const isArchivedSession = (session: Session): boolean => Boolean(session.time?.archived);
+
+type SessionScopeOwners = Args['sessionOwners'];
+
+const haveSameSessionScopes = (left: SessionScopeOwners, right: SessionScopeOwners): boolean => {
+  if (left === right) return true;
+  if (!left || !right || left.size !== right.size) return false;
+  for (const [sessionId, owner] of right) {
+    if (left.get(sessionId)?.scopeDirectory !== owner.scopeDirectory) return false;
+  }
+  return true;
+};
+
+export const useSessionGrouping = (args: Args) => {
+  const { t } = useI18n();
+  const gitBranchesRef = React.useRef(args.gitBranches);
+  gitBranchesRef.current = args.gitBranches;
+  const sessionOrderRanksRef = React.useRef(args.sessionOrderRanks);
+  sessionOrderRanksRef.current = args.sessionOrderRanks;
+  const sessionByIdRef = React.useRef(args.sessionById);
+  sessionByIdRef.current = args.sessionById;
+  const childrenMapRef = React.useRef(args.childrenMap);
+  childrenMapRef.current = args.childrenMap;
+  const nestedSessionIdsRef = React.useRef(args.nestedSessionIds);
+  nestedSessionIdsRef.current = args.nestedSessionIds;
+  const sessionOwnersRef = React.useRef(args.sessionOwners);
+  const sessionOwners = React.useMemo(() => {
+    if (!haveSameSessionScopes(sessionOwnersRef.current, args.sessionOwners)) {
+      sessionOwnersRef.current = args.sessionOwners;
+    }
+    return sessionOwnersRef.current;
+  }, [args.sessionOwners]);
+  const buildGroupedSessions = React.useCallback(
+    (
+      projectSessions: Session[],
+      projectRoot: string | null,
+      availableWorktrees: WorktreeMetadata[],
+      projectRootBranch: string | null,
+      projectIsRepo: boolean,
+    ) => {
+      const normalizedProjectRoot = normalizePath(projectRoot ?? null);
+      const sortedProjectSessions = dedupeSessionsById(projectSessions);
+
+      const sessionMap = sessionByIdRef.current;
+
+      const worktreeByPath = buildProjectWorktreeIndex(availableWorktrees, normalizedProjectRoot);
+      const getSessionWorktree = (session: Session): WorktreeMetadata | null => {
+        const sessionDirectory = normalizePath((session as Session & { directory?: string | null }).directory ?? null);
+        const sessionWorktreeMeta = args.worktreeMetadata.get(session.id) ?? null;
+        if (sessionWorktreeMeta) return sessionWorktreeMeta;
+        if (sessionDirectory) {
+          const worktree = findPrefixWorktreeEntry(sessionDirectory, worktreeByPath);
+          if (worktree && sessionDirectory !== normalizedProjectRoot) {
+            return worktree;
+          }
+        }
+        return null;
+      };
+
+      const claimedSessionIds = new Set<string>();
+      const buildProjectNode = (session: Session): SessionNode => {
+        claimedSessionIds.add(session.id);
+        const children = isArchivedSession(session) ? [] : childrenMapRef.current.get(session.id) ?? [];
+        const childNodes: SessionNode[] = [];
+        for (const child of children) {
+          if (isArchivedSession(child) || claimedSessionIds.has(child.id)) continue;
+          childNodes.push(buildProjectNode(child));
+        }
+        return { session, children: childNodes, worktree: getSessionWorktree(session) };
+      };
+
+      const isHiddenSubsession = (session: Session): boolean => {
+        const parentID = session.parentID;
+        if (!parentID) return false;
+        if (isArchivedSession(session)) return true;
+        const parentSession = sessionMap.get(parentID);
+        return Boolean(parentSession && isArchivedSession(parentSession));
+      };
+
+      const rootCandidates = sortedProjectSessions.filter((session) => {
+        if (isArchivedSession(session)) return !session.parentID;
+        return !nestedSessionIdsRef.current.has(session.id);
+      });
+
+      const isInNestingCycle = (session: Session): boolean => {
+        const seen = new Set<string>();
+        let current: Session | undefined = session;
+        while (current && !isArchivedSession(current)) {
+          if (seen.has(current.id)) return true;
+          seen.add(current.id);
+          const parentId = resolveSessionNestingParentId(current, (id) => sessionMap.get(id));
+          current = parentId && sessionMap.has(parentId) ? sessionMap.get(parentId) : undefined;
+        }
+        return false;
+      };
+
+      const roots: SessionNode[] = [];
+      const addRoot = (session: Session): void => {
+        if (claimedSessionIds.has(session.id)) return;
+        roots.push(buildProjectNode(session));
+      };
+      rootCandidates.forEach(addRoot);
+      sortedProjectSessions.forEach((session) => {
+        if (!claimedSessionIds.has(session.id) && !isHiddenSubsession(session) && isInNestingCycle(session)) addRoot(session);
+      });
+
+      const groupedNodes = new Map<string, SessionNode[]>();
+      const archivedKey = '__archived__';
+
+      const getGroupKey = (session: Session) => {
+        if (session.time?.archived) return archivedKey;
+        const resolvedScope = sessionOwners?.get(session.id)?.scopeDirectory;
+        if (resolvedScope) {
+          if (resolvedScope === normalizedProjectRoot) return normalizedProjectRoot ?? '__project_root__';
+          const scopeWorktree = findPrefixWorktreeEntry(resolvedScope, worktreeByPath);
+          if (scopeWorktree) return normalizePath(scopeWorktree.path) ?? scopeWorktree.path;
+        }
+        const metadataPath = normalizePath(args.worktreeMetadata.get(session.id)?.path ?? null);
+        const normalizedDir = metadataPath ?? resolveGlobalSessionDirectory(session);
+        if (!normalizedDir) return normalizedProjectRoot ?? '__project_root__';
+        if (normalizedDir === normalizedProjectRoot) return normalizedProjectRoot ?? '__project_root__';
+        const dirWorktree = findPrefixWorktreeEntry(normalizedDir, worktreeByPath);
+        if (dirWorktree) return normalizePath(dirWorktree.path) ?? dirWorktree.path;
+        return normalizedProjectRoot ?? '__project_root__';
+      };
+
+      roots.forEach((node) => {
+        const groupKey = getGroupKey(node.session);
+        if (!groupedNodes.has(groupKey)) groupedNodes.set(groupKey, []);
+        groupedNodes.get(groupKey)?.push(node);
+      });
+
+      const rootKey = normalizedProjectRoot ?? '__project_root__';
+      const groups: SessionGroup[] = [{
+        id: 'root',
+        label: (projectIsRepo && projectRootBranch && projectRootBranch !== 'HEAD')
+          ? t('sessions.sidebar.grouping.projectRootWithBranch', { branch: projectRootBranch })
+          : t('sessions.sidebar.grouping.projectRoot'),
+        branch: projectRootBranch ?? null,
+        description: normalizedProjectRoot ? formatPathForDisplay(normalizedProjectRoot, args.homeDirectory) : null,
+        isMain: true,
+        isArchivedBucket: false,
+        worktree: null,
+        directory: normalizedProjectRoot,
+        folderScopeKey: normalizedProjectRoot,
+        sessions: groupedNodes.get(rootKey) ?? [],
+      }];
+
+      const worktreeActivityInfo = new Map<string, { hasActiveSession: boolean; lastUpdatedAt: number }>();
+      availableWorktrees.forEach((meta) => {
+        const directory = normalizePath(meta.path) ?? meta.path;
+        const sessionsInWorktree = groupedNodes.get(directory) ?? [];
+        const hasActiveSession = sessionsInWorktree.length > 0;
+        const lastUpdatedAt = sessionsInWorktree.reduce((max, node) => {
+          const updatedAt = getSessionLifecycleOrderValue(node.session, sessionOrderRanksRef.current);
+          if (!Number.isFinite(updatedAt)) {
+            return max;
+          }
+          return Math.max(max, updatedAt);
+        }, 0);
+
+        worktreeActivityInfo.set(directory, { hasActiveSession, lastUpdatedAt });
+      });
+
+      const compareWorktreeLabels = (a: WorktreeMetadata, b: WorktreeMetadata): number => {
+        const aLabel = (a.label || a.branch || a.name || a.path || '').toLowerCase();
+        const bLabel = (b.label || b.branch || b.name || b.path || '').toLowerCase();
+        return aLabel.localeCompare(bLabel);
+      };
+      const sortedWorktrees = [...availableWorktrees].sort((a, b) => {
+        const aDir = normalizePath(a.path) ?? a.path;
+        const bDir = normalizePath(b.path) ?? b.path;
+        const aInfo = worktreeActivityInfo.get(aDir) ?? { hasActiveSession: false, lastUpdatedAt: 0 };
+        const bInfo = worktreeActivityInfo.get(bDir) ?? { hasActiveSession: false, lastUpdatedAt: 0 };
+
+        if (aInfo.hasActiveSession !== bInfo.hasActiveSession) {
+          return aInfo.hasActiveSession ? -1 : 1;
+        }
+
+        if (aInfo.hasActiveSession && bInfo.hasActiveSession) {
+          return bInfo.lastUpdatedAt - aInfo.lastUpdatedAt;
+        }
+
+        const aSeen = getWorktreeFirstSeenAt(a.path);
+        const bSeen = getWorktreeFirstSeenAt(b.path);
+        if (aSeen !== bSeen) {
+          return bSeen - aSeen;
+        }
+
+        return compareWorktreeLabels(a, b);
+      });
+
+      const worktreeGroups = sortedWorktrees;
+      worktreeGroups.forEach((meta) => {
+        const directory = normalizePath(meta.path) ?? meta.path;
+        const currentBranch = gitBranchesRef.current.get(directory)?.trim() || null;
+        const metadataBranch = meta.branch?.trim() || null;
+        const label = resolveWorktreeGroupLabel(meta, currentBranch, formatDirectoryName(directory, args.homeDirectory) || directory);
+
+        groups.push({
+          id: `worktree:${directory}`,
+          label,
+          branch: currentBranch || metadataBranch,
+          description: formatPathForDisplay(directory, args.homeDirectory),
+          isMain: false,
+          isArchivedBucket: false,
+          worktree: meta,
+          directory,
+          folderScopeKey: directory,
+          sessions: groupedNodes.get(directory) ?? [],
+        });
+      });
+
+      const archivedSessions = groupedNodes.get(archivedKey) ?? [];
+      if (archivedSessions.length > 0) {
+        groups.push({
+          id: 'archived',
+          label: t('sessions.sidebar.grouping.archived'),
+          branch: null,
+          description: t('sessions.sidebar.grouping.archivedDescription'),
+          isMain: false,
+          isArchivedBucket: true,
+          worktree: null,
+          directory: null,
+          folderScopeKey: normalizedProjectRoot ? getArchivedScopeKey(normalizedProjectRoot) : null,
+          sessions: archivedSessions,
+        });
+      }
+
+      return groups;
+    },
+    [args.homeDirectory, args.worktreeMetadata, sessionOwners, t],
+  );
+
+  const getGroupingSessions = React.useCallback((projectSessions: readonly Session[]): Session[] => {
+    const sessionMap = sessionByIdRef.current;
+    const included = new Set<string>();
+    const traversedDescendants = new Set<string>();
+    const result: Session[] = [];
+    const add = (session: Session): void => {
+      if (included.has(session.id)) return;
+      included.add(session.id);
+      result.push(session);
+    };
+    const visitDescendants = (session: Session): void => {
+      if (traversedDescendants.has(session.id)) return;
+      traversedDescendants.add(session.id);
+      add(session);
+      for (const child of childrenMapRef.current.get(session.id) ?? []) {
+        visitDescendants(child);
+      }
+    };
+    for (const session of projectSessions) {
+      visitDescendants(session);
+      const ancestors = new Set<string>([session.id]);
+      let current = session;
+      while (true) {
+        const parentId = resolveSessionNestingParentId(current, (id) => sessionMap.get(id));
+        const parent = parentId ? sessionMap.get(parentId) : undefined;
+        if (!parent || ancestors.has(parent.id)) break;
+        ancestors.add(parent.id);
+        add(parent);
+        current = parent;
+      }
+    }
+    return result;
+  }, []);
+
+  return {
+    buildGroupedSessions,
+    getGroupingSessions,
+  };
+};
+
+type RenderedSection = {
+  project: { id: string };
+  groups: readonly SessionGroup[];
+};
+
+export const resolveRenderedGroupKey = (
+  sections: readonly RenderedSection[],
+  projectId: string,
+  fallbackGroupKey: string,
+): string => {
+  const section = sections.find((entry) => entry.project.id === projectId);
+  const group = section?.groups.find((entry) => entry.isMain && !entry.isArchivedBucket);
+  return section && group ? `${section.project.id}:${group.id}` : fallbackGroupKey;
+};

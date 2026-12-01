@@ -1,0 +1,67 @@
+import type { Express } from "express";
+import type { Server } from "http";
+
+export interface WebUiServerController {
+  expressApp: Express;
+  httpServer: Server;
+  getPort: () => number | null;
+  getTunnelUrl: () => string | null;
+  getQuitRiskStatus: () => {
+    tunnel: { active: boolean };
+    scheduledTasks: {
+      hasEnabledScheduledTasks: boolean;
+      hasRunningScheduledTasks: boolean;
+      enabledScheduledTasksCount: number;
+      runningScheduledTasksCount: number;
+    };
+  };
+  stop: (options?: { exitProcess?: boolean }) => Promise<void>;
+}
+
+export interface DesktopUpdateInfo {
+  available: boolean;
+  currentVersion?: string;
+  version?: string | null;
+  body?: string | null;
+  date?: string | null;
+  installBlocked?: 'desktop-host';
+}
+
+export interface DesktopUpdater {
+  check: () => Promise<DesktopUpdateInfo>;
+  install: () => Promise<DesktopUpdateInfo>;
+  restart: () => Promise<void> | void;
+}
+
+export interface StartWebUiServerOptions {
+  port?: number;
+  host?: string;
+  attachSignals?: boolean;
+  exitOnShutdown?: boolean;
+  uiPassword?: string | null;
+  apiOnly?: boolean;
+  onTunnelReady?: (url: string) => void;
+  onDesktopNotification?: (payload: { title?: string; body?: string; kind?: string; sessionId?: string }) => void;
+  getIsWindowFocused?: () => boolean;
+  getDesktopRuntimeConfig?: () => { apiBaseUrl: string; requestHeaders: Record<string, string> };
+  desktopUpdater?: DesktopUpdater;
+  trashFile?: (filePath: string) => Promise<void>;
+}
+
+export declare function startWebUiServer(
+  options?: StartWebUiServerOptions
+): Promise<WebUiServerController>;
+
+export declare function gracefulShutdown(options?: { exitProcess?: boolean }): Promise<void>;
+export declare function restartPiHost(): Promise<void>;
+export declare function parseArgs(argv?: string[]): {
+  port: number;
+  host?: string;
+  uiPassword: string | null;
+  tryCfTunnel: boolean;
+  tunnelProvider?: string;
+  tunnelMode?: string;
+  tunnelConfigPath?: string | null;
+  tunnelToken?: string;
+  tunnelHostname?: string;
+};

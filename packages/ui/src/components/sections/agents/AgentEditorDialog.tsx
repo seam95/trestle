@@ -1,0 +1,345 @@
+import React from 'react';
+import type { AgentDefinitionsSnapshot, RemoveAgentDefinitionInput, SaveAgentDefinitionInput, WireModel } from '@pialo/contracts';
+
+import { Button } from '@/components/ui/button';
+import { useConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Textarea } from '@/components/ui/textarea';
+import {
+  SETTINGS_FIELDS_STACK_CLASS,
+  SETTINGS_FIELD_LABEL_CLASS,
+  SETTINGS_OPTION_STACK_CLASS,
+  SETTINGS_SELECT_TRIGGER_CLASS,
+  SettingsCheckboxRow,
+  SettingsControlGroup,
+  SettingsStackedField,
+} from '@/components/sections/shared/SettingsSection';
+import type { AgentDefinitionRemoveOutcome, AgentDefinitionSaveOutcome } from '@/hooks/useAgentDefinitions';
+import { usePiModelsCatalog } from '@/hooks/usePiModelsCatalog';
+import { useI18n } from '@/lib/i18n';
+import { agentRemoveInputOf, agentSaveInputOf, removableDefinitionOf, type AgentEditorTarget } from './agentSaveInput';
+import { READ_ONLY_SELECTABLE_TOOLS, SELECTABLE_TOOLS } from './roleTools';
+
+interface AgentEditorDialogProps {
+  target: AgentEditorTarget;
+  snapshot: AgentDefinitionsSnapshot | null;
+  saving: boolean;
+  onClose: () => void;
+  onSave: (input: SaveAgentDefinitionInput) => Promise<AgentDefinitionSaveOutcome>;
+  onRemove: (input: RemoveAgentDefinitionInput) => Promise<AgentDefinitionRemoveOutcome>;
+}
+
+interface EditorFailure {
+  message: string;
+  conflict: boolean;
+  nameTaken: boolean;
+}
+
+const INHERIT_MODEL = 'inherit';
+const ROLE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+const modelGroups = (models: readonly WireModel[]): Array<{ provider: string; models: WireModel[] }> => {
+  const groups = new Map<string, WireModel[]>();
+  for (const model of models) {
+    const group = groups.get(model.provider);
+    if (group) group.push(model);
+    else groups.set(model.provider, [model]);
+  }
+  return [...groups].map(([provider, entries]) => ({ provider, models: entries }));
+};
+
+export const AgentEditorDialog: React.FC<AgentEditorDialogProps> = ({
+  target,
+  snapshot,
+  saving,
+  onClose,
+  onSave,
+  onRemove,
+}) => {
+  const { t } = useI18n();
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
+  const catalog = usePiModelsCatalog();
+  const source = target.kind === 'edit' ? target.definition : null;
+  const overridesBuiltin = source !== null && snapshot?.definitions.some((entry) => entry.scope === 'builtin' && entry.name === source.name) === true;
+  const removable = removableDefinitionOf(target);
+  const [name, setName] = React.useState(source?.name ?? '');
+  const [description, setDescription] = React.useState(source?.description ?? '');
+  const [model, setModel] = React.useState(source?.model ?? INHERIT_MODEL);
+  const [prompt, setPrompt] = React.useState(source?.prompt ?? '');
+  const [toolsInherited, setToolsInherited] = React.useState(source?.tools === undefined);
+  const [tools, setTools] = React.useState<string[]>(source?.tools ?? []);
+  const [failure, setFailure] = React.useState<EditorFailure | null>(null);
+  const [removing, setRemoving] = React.useState(false);
+
+  const readOnlyRole = source?.readOnly === true;
+  const availableTools = readOnlyRole ? READ_ONLY_SELECTABLE_TOOLS : SELECTABLE_TOOLS;
+  const readOnlyNames = READ_ONLY_SELECTABLE_TOOLS.map((tool) => tool.name).join(', ');
+  const nameValid = ROLE_NAME.test(name.trim());
+  const promptValid = prompt.trim().length > 0;
+  const conflict = failure?.conflict === true;
+  const groups = modelGroups(catalog.models);
+  const modelKnown = model === INHERIT_MODEL || catalog.models.some((entry) => `${entry.provider}/${entry.id}` === model);
+  const keepsAdvancedFields = source !== null
+    && (source.thinking !== undefined || source.maxTurns !== undefined);
+  const modelNotice = catalog.error
+    ? t('settings.agents.editor.modelsFailed')
+    : catalog.loading || modelKnown
+      ? undefined
+      : t('settings.agents.editor.modelMissing', { model });
+  const trimmedName = name.trim();
+  const collidingDefinition = (entries: AgentDefinitionsSnapshot | null | undefined) => {
+    const lower = trimmedName.toLowerCase();
+    return entries?.definitions.find((entry) => (
+      entry.file !== null
+      && entry.scope === target.scope
+      && entry.source !== source?.source
+      && entry.name.toLowerCase() === lower
+    )) ?? null;
+  };
+  const savedVersion = conflict
+    ? (failure?.nameTaken || !source
+      ? collidingDefinition(snapshot)
+      : snapshot?.definitions.find((entry) => entry.source === source.source) ?? null)
+    : null;
+
+  const clearRecoverableFailure = (): void => {
+    setFailure((current) => (current && (current.nameTaken || !current.conflict) ? null : current));
+  };
+
+  const toggleTool = (tool: string, checked: boolean): void => {
+    setTools((current) => (checked
+      ? current.includes(tool) ? current : [...current, tool]
+      : current.filter((entry) => entry !== tool)));
+  };
+
+  const save = async (): Promise<void> => {
+    if (saving || conflict || !nameValid || !promptValid) return;
+    const selected = readOnlyRole
+      ? tools.filter((tool) => !SELECTABLE_TOOLS.some((entry) => entry.name === tool) || READ_ONLY_SELECTABLE_TOOLS.some((entry) => entry.name === tool))
+      : tools;
+    const input = agentSaveInputOf(target, {
+      name,
+      description,
+      prompt,
+      model: model === INHERIT_MODEL ? null : model,
+      tools: toolsInherited ? null : selected,
+    });
+    const outcome = await onSave(input);
+    if (outcome.kind === 'saved') {
+      onClose();
+      return;
+    }
+    if (outcome.kind !== 'conflict') {
+      setFailure({ message: outcome.message, conflict: false, nameTaken: false });
+      return;
+    }
+    const latestSource = source !== null
+      ? outcome.snapshot?.definitions.find((entry) => entry.source === source.source)
+      : undefined;
+    const sourceUnchanged = source !== null
+      && source.version !== null
+      && latestSource !== undefined
+      && latestSource.version === source.version;
+    const renameCollided = sourceUnchanged
+      && (collidingDefinition(outcome.snapshot) !== null || source.name !== trimmedName);
+    setFailure({
+      message: outcome.message,
+      conflict: true,
+      nameTaken: input.expectedVersion === undefined || renameCollided,
+    });
+  };
+
+  const remove = async (): Promise<void> => {
+    if (removable === null) return;
+    const confirmed = await confirm({
+      title: overridesBuiltin
+        ? t('settings.agents.editor.restore.title', { name: removable.name })
+        : t('settings.agents.editor.delete.title', { name: removable.name }),
+      message: overridesBuiltin
+        ? t('settings.agents.editor.restore.message', { name: removable.name })
+        : t('settings.agents.editor.delete.message'),
+      action: overridesBuiltin ? t('settings.agents.editor.restore.action') : t('settings.agents.editor.delete.action'),
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setRemoving(true);
+    const outcome = await onRemove(agentRemoveInputOf(target, removable, target.directory));
+    setRemoving(false);
+    if (outcome.kind === 'removed') {
+      onClose();
+      return;
+    }
+    setFailure({ message: outcome.message, conflict: false, nameTaken: false });
+  };
+
+  return (
+    <>
+      <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>
+              {source ? t('settings.agents.editor.editTitle', { name: source.name }) : t('settings.agents.editor.createTitle')}
+            </DialogTitle>
+            <DialogDescription>{t('settings.agents.editor.description')}</DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pe-1">
+            {overridesBuiltin ? (
+              <p className="typography-meta text-muted-foreground">{t('settings.agents.editor.overrideNotice')}</p>
+            ) : null}
+            <SettingsStackedField
+              label={t('settings.agents.editor.name')}
+              description={name.trim().length > 0 && !nameValid ? t('settings.agents.editor.nameInvalid') : undefined}
+              descriptionPlacement="after"
+            >
+              <Input
+                dir="ltr"
+                value={name}
+                placeholder={t('settings.agents.editor.namePlaceholder')}
+                aria-label={t('settings.agents.editor.name')}
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                  setName(event.target.value);
+                  clearRecoverableFailure();
+                }}
+              />
+            </SettingsStackedField>
+            <SettingsStackedField label={t('settings.agents.editor.descriptionLabel')}>
+              <Input
+                value={description}
+                placeholder={t('settings.agents.editor.descriptionPlaceholder')}
+                aria-label={t('settings.agents.editor.descriptionLabel')}
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => setDescription(event.target.value)}
+              />
+            </SettingsStackedField>
+            <SettingsStackedField
+              label={t('settings.agents.editor.model')}
+              info={t('settings.agents.editor.modelInfo')}
+              description={modelNotice}
+              descriptionPlacement="after"
+            >
+              <Select value={model} onValueChange={(value: string) => setModel(value)}>
+                <SelectTrigger className={SETTINGS_SELECT_TRIGGER_CLASS} aria-label={t('settings.agents.editor.model')}>
+                  <SelectValue>
+                    {model === INHERIT_MODEL ? t('settings.agents.editor.modelInherit') : model}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={INHERIT_MODEL}>{t('settings.agents.editor.modelInherit')}</SelectItem>
+                  {!modelKnown ? <SelectItem value={model}>{model}</SelectItem> : null}
+                  {groups.length > 0 ? <SelectSeparator /> : null}
+                  {groups.map((group) => (
+                    <SelectGroup key={group.provider}>
+                      {groups.length > 1 ? <SelectLabel>{group.provider}</SelectLabel> : null}
+                      {group.models.map((entry) => (
+                        <SelectItem key={entry.id} value={`${entry.provider}/${entry.id}`}>{`${entry.provider}/${entry.id}`}</SelectItem>
+                      ))}
+                    </SelectGroup>
+                  ))}
+                </SelectContent>
+              </Select>
+            </SettingsStackedField>
+            <SettingsControlGroup
+              title={t('settings.agents.editor.tools')}
+              info={t('settings.agents.editor.toolsInfo')}
+              description={readOnlyRole ? t('settings.agents.editor.toolsReadOnly', { name: source?.name ?? '', tools: readOnlyNames }) : undefined}
+            >
+              <div className={SETTINGS_OPTION_STACK_CLASS}>
+                <SettingsCheckboxRow
+                  checked={toolsInherited}
+                  onChange={setToolsInherited}
+                  label={t('settings.agents.editor.toolsInherit')}
+                  ariaLabel={t('settings.agents.editor.toolsInherit')}
+                />
+                <div className="ps-6">
+                  <div className={SETTINGS_OPTION_STACK_CLASS}>
+                    {availableTools.map((tool) => (
+                      <SettingsCheckboxRow
+                        key={tool.name}
+                        checked={!toolsInherited && tools.includes(tool.name)}
+                        disabled={toolsInherited}
+                        onChange={(checked) => toggleTool(tool.name, checked)}
+                        label={tool.name}
+                        ariaLabel={tool.name}
+                      />
+                    ))}
+                  </div>
+                  {source !== null && source.tools !== undefined && source.tools.some((tool) => !SELECTABLE_TOOLS.some((entry) => entry.name === tool)) ? (
+                    <p className="typography-micro text-muted-foreground">
+                      {t('settings.agents.editor.toolsOtherKept', { tools: source.tools.filter((tool) => !SELECTABLE_TOOLS.some((entry) => entry.name === tool)).join(', ') })}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            </SettingsControlGroup>
+            <SettingsStackedField
+              label={t('settings.agents.editor.prompt')}
+              info={keepsAdvancedFields ? t('settings.agents.editor.advanced') : undefined}
+              controlClassName="w-full max-w-none"
+            >
+              <Textarea
+                rows={10}
+                outerClassName="min-h-56"
+                className="w-full"
+                value={prompt}
+                placeholder={t('settings.agents.editor.promptPlaceholder')}
+                aria-label={t('settings.agents.editor.prompt')}
+                onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => setPrompt(event.target.value)}
+              />
+            </SettingsStackedField>
+            {failure ? (
+              <div role="alert" className="space-y-1">
+                <p className="typography-meta text-[var(--status-error)]">
+                  {!conflict
+                    ? failure.message
+                    : failure.nameTaken
+                      ? t('settings.agents.editor.nameTaken', { name: name.trim() })
+                      : t('settings.agents.editor.conflict', { name: source?.name ?? name.trim() })}
+                </p>
+                {conflict ? <p dir="ltr" className="typography-micro break-all text-muted-foreground">{failure.message}</p> : null}
+              </div>
+            ) : null}
+            {savedVersion ? (
+              <div className={SETTINGS_FIELDS_STACK_CLASS}>
+                <div className={SETTINGS_FIELD_LABEL_CLASS}>{t('settings.agents.editor.savedVersion')}</div>
+                <p className="typography-meta text-muted-foreground">
+                  {savedVersion.description || savedVersion.name}
+                  {' · '}
+                  {savedVersion.model ?? t('settings.agents.editor.modelInherit')}
+                </p>
+                <Textarea
+                  rows={6}
+                  readOnly
+                  className="w-full"
+                  value={savedVersion.prompt}
+                  aria-label={t('settings.agents.editor.savedVersionPrompt')}
+                />
+              </div>
+            ) : null}
+          </div>
+          <DialogFooter>
+            {removable !== null ? (
+              <Button variant="ghost" className="me-auto" disabled={removing} onClick={() => void remove()}>
+                {overridesBuiltin ? t('settings.agents.editor.restore.action') : t('settings.agents.editor.delete.action')}
+              </Button>
+            ) : null}
+            <Button variant="ghost" onClick={onClose}>{t('settings.mcp.workbench.editor.cancel')}</Button>
+            <Button disabled={saving || conflict || !nameValid || !promptValid} onClick={() => void save()}>
+              {saving ? t('settings.mcp.workbench.editor.saving') : t('settings.mcp.workbench.editor.save')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {confirmDialog}
+    </>
+  );
+};

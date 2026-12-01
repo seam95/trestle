@@ -1,0 +1,20 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/contracts" },
+    { "path": "./packages/ui/tsconfig.json" },
+    { "path": "./packages/web/tsconfig.json" },
+    { "path": "./packages/electron/tsconfig.json" }
+  ],
+  "compilerOptions": {
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@pialo/ui/*": ["./packages/ui/src/*"],
+      "@pialo/web/*": ["./packages/web/src/*"]
+    }
+  }
+}

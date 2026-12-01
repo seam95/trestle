@@ -1,0 +1,761 @@
+# Pi Host (`server/lib/pi`)
+
+The in-process host for `@earendil-works/pi-coding-agent@1.5.2`. It owns the Pi
+runtime, sessions, model and provider state, image references, and the
+`/api/pi/ws` gateway. `server/lib/shared`, `server/lib/git` and `@pialo/contracts` are its only
+shared layers; the deleted upstream runtime has no remaining dependency path.
+
+## Module map
+
+| Module | Responsibility |
+|---|---|
+| `host-env.ts` | Reads and writes `<PIALO_DATA_DIR>/pi-environment.json` (mode `0600`) and applies it to `process.env` before any Pi component exists. No Pi import. |
+| `agents-md.ts` | `GET`/`PUT /api/behavior/agents-md`: reads and writes the global context file Pi loads from `getAgentDir()`, with the candidate order `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`. A write carries the content it replaces and reports a conflict instead of overwriting an edit made elsewhere. |
+| `runtime-generation.ts` | Creates the single `ModelRuntime` offline (`PI_OFFLINE=1`, `allowModelNetwork: false`), refreshes catalogs single-flight with a 15 s budget, settles credential writes on shutdown. |
+| `settings-view.ts` | The only place that calls `SettingsManager.create`. Provides the `all`/`enabled`/`none` package views and builds session settings whose `getImageAutoResize` is permanently `false` and whose cache-warming default is `streaming`. `readHostPiSettings`/`writeHostPiSettings`, `writeDefaultModelSetting` and `writeCacheWarming` share one in-process write queue, the `.pialo.lock` file lock and an atomic replace; a write re-reads the file under the lock and merges only its own keys, so external fields survive. Every session warmer follows the global `settings.json` through an mtime-stamped re-read, so a mode change applies to running chats without a restart. |
+| `models-file.ts` | 宿主通过此模块修改 `getAgentDir()/models.json`。JSONC 编辑保留注释和 BOM，写入串行且原子执行。 |
+| `agent-dir-watcher.ts` | 监听有效 Pi agent 目录。合并 `models.json` 和 `settings.json` 的写入事件，包含原子替换。格式错误的文件不会触发刷新。 |
+| `provider-auth.ts` | Redacted provider status (login capability derived from each provider's own auth surface), OAuth/API-key login state machines with reply/cancel, a stable device id, and a read-only API-key lookup for other host services. Never touches `bun-oauth`. |
+| `plain-text-theme.ts` | Pi's `Theme` with every style removed, for rendering Pi text without ANSI. |
+| `trash.ts` | Moves a transcript to the OS trash through the injected implementation (Electron `shell.trashItem`) or the `trash` package. There is no `unlink` fallback. |
+| `session-repair.ts` | Appends the missing `toolResult` for tail tool calls left open by a crash or a truncated response. |
+| `session-deletion-batches.ts` | 会话删除的预览与批次：按谱系递归计算范围，签发绑定连接的预览版本，落盘批次，按孩子在先的顺序执行，恢复冻结范围，提供会话树锁。 |
+| `session-deletion-routes.ts` | `session.delete` 与预览、确认、续删、取消批次四个 RPC，外加 `session.detachSubsessions` 归档前解绑。`session.delete` 遇到有子会话的会话要求确认；确认可带 `subsessionPolicy: 'delete' \| 'detach'`。 |
+| `event-projection.ts` | Whitelists session events for the wire: strips both `structuredContent` copies (top level and `details`), shrinks compaction results, sanitizes ANSI, and projects images. |
+| `wire-frame-budget.ts` | Measures the final serialized frame in UTF-8 bytes, truncates long strings to a budget, and reports when a structure cannot be reduced; session transcripts and subagent transcripts share its per-message and envelope budgets. |
+| `bounded-settle.ts` | Waits on a group of shutdown tasks with one budget and reports `{ settled, timedOut, failed }` instead of swallowing overruns. |
+| `image-store.ts` | Structural-sharing image projection with a SHA-256 reference, a 256 MiB base64 LRU, a live-session lookup, and bounded image serving. |
+| `image-guard.ts` | Pi `context` hook that replaces images an Anthropic-family provider cannot accept (size, count, MIME, total budget). |
+| `session-state.ts` | 管理权威会话状态、运行起点和已读回执，并原子写入 `session-lifecycle.json` 与 `session-receipts.json`。首次发布运行中状态时记录起点，后续状态更新沿用该起点。前台与后台工作均结束后清除起点。宿主重启时丢弃旧的运行起点。 |
+| `session-lifecycle.ts` | Live/preparing/tearing-down tables, global and per-directory generations, disposal, and a 3 s bounded concurrent shutdown. |
+| `session-summary-state.ts` | Stamps a `SessionSummary` with the Pialo state the transcript lacks: the lifecycle `state` and, from the archive index, `archivedAt`. `stampListedSessions` fails when the index is unreadable; `stampOpenedSession` omits the stamp instead. `readSessionArchive` adapts the archive store to the reader the disk takes: `load()` for readability, `getAll()` for the current index. |
+| `session-disk.ts` | `SessionManager.create/open/list`, readline header validation, directory scoping, saved-model resolution (virtual-model-aware branch selection, provider rename mapping, and an `unavailableSavedModel` gate), repair on open, rename, and trash-based deletion. |
+| `session-queue.ts` | Prompt/steer/follow-up with immediate acceptance, queue reconciliation, removal replay, and abort with queue restore. Each queued message carries its own internal `turnOrigin` (`user` or `agent`) so a programmatic prompt never overwrites the origin of a user message queued beside it. Steer reports `queued` unless Pi returned no disposition at all: an input handler that answers `handled` consumed the message, which is a delivery, so reporting it dropped would make clients resend it. A steer that arrives after the turn settled starts its own run, because nothing drains the steering lane while the agent is idle, and it still reports `queued` so the client does not resend it. The queue state reports each row's shown text (the display text, else the model text) so a client row carrying the same text keeps its attachments and send configuration; a removal finds the row by its expected text before falling back to the index, because a client may reorder its rows. The first prompt also claims a readable title and starts its generation in parallel. |
+| `session-title.ts` | Title policy: the first input becomes the immediate title, one model title starts with the first turn and replaces it when it arrives, and a manual rename always wins. Parses the model's JSON title and ignores thinking. |
+| `session-manager.ts` | Public session facade: create/list/messages/state, queue operations, model and thinking changes, compact, stats, completion receipts, image source. After a session is created, attached or reloaded it activates a loaded `codemode` tool unless `defaultTools` disables it. |
+| `request-replay-cache.ts` | `(client, requestId)` idempotency with payload fingerprints and per-client plus global memory bounds. |
+| `held-snapshots.ts` | Coalesces stream snapshots while a socket is buffered and flushes them behind a per-session barrier. |
+| `socket-send.ts` | Outbound backpressure isolation over the `ws` socket captured from `handleUpgrade`; no private `_socket` access. |
+| `ws-server.ts` | `/api/pi/ws`: upgrade auth and origin checks, zod frame validation, replay responses, welcome, pushes, ping/pong, and bounded close. |
+| `server-wiring.ts` | Composes the host, routes the RPC methods with zod parameter parsing, mounts image routes, attaches the WebSocket, and owns shutdown order. |
+| `host-routes.ts` | 处理模型、provider、自定义端点、宿主环境、缓存预热和全局会话默认模型的 RPC。 |
+| `ecosystem-wiring.ts` | Dispatches the Stage 5 method families to the MCP, governance and session-resource route modules. |
+| `web-ui-context.ts` | Pi extension UI bridge: select/confirm/input/editor dialogs, tool-call anchors, multi-client dismiss, timeout/abort handling, and headless safe stubs. |
+| `tool-responses.ts` | Five-phase interactive tool mailbox: expected, waiting, accepted-uncommitted, superseded and stopped, with `turn_end` persistence confirmation and abort grace. |
+| `ask-user-question.ts` | Built-in `ask_user_question` inline extension; isolates parallel calls in one assistant message and pre-registers the first interactive call. |
+| `extensions/` | 内联 Pi 扩展：`pialo_knowledge`、`pialo_schedule`、隐藏子智能体的 `subagents.ts`、可见子会话的 `subsessions.ts`，以及按设置开关撤下与恢复工具的 `tool-setting-gate.ts`。契约与不变式见 `extensions/DOCUMENTATION.md`。 |
+| `extensions-host.ts` | Builds each session's `DefaultResourceLoader`: inline ask-user-question, MCP, tool search, skill catalog/carryover, subagents, subsessions and background commands; records loaded extensions. |
+| `mcp-config.ts` | `mcp-grants.json` (`0600`, symlink-refusing), canonical entry fingerprints, target fingerprints, global/project switches and tool grants keyed by primary worktree storage directory. |
+| `mcp-host.ts` | Built-in MCP, tool-search and codemode factories, write-tool four-state approval, read-only passthrough, 64 KiB result trimming, OAuth lock and redacted log tail. `mcp` and `codemode` are always registered as replaceable builtins; only `tool-search` follows its resource switch. |
+| `mcp-routes.ts` | MCP status/config CRUD/revoke/reload/sign-in/sign-out/log RPCs and worktree-aware status fan-out. |
+| `project-directory.ts` | Directory normalization (`normalizeDirectory`) and verified linked-worktree-to-primary-root resolution (`resolveProjectStorageDirectory`) shared by `project-trust.ts` and `mcp-config.ts`. |
+| `project-trust.ts` | `pi-trust.json` (`0600`, symlink-refusing): `.pi/` resource trust, alias-skill trust/acknowledgements, pending-resource summary with its deferred snapshot, skill switches and disabled package sources. `builtin:mcp` always reads as enabled and `builtin:tool-search` reads its global state only; a global resource write clears the same id's project override. |
+| `skills-governance.ts` | Skill admission across project (`.pi/skills` and ancestor `.agents/skills` up to the Git root), builtin, user (`<agentDir>/skills` and `~/.agents/skills`) and alias scopes, 2% catalog budget, `skill_search`, distinctive-term hints and compaction carryover. |
+| `skills-store.ts` | Managed skill listing, markdown read/create/update/delete, 128 KiB bound, atomic writes behind validated roots. |
+| `prompts-store.ts` | Prompt template listing and file operations under the user and project prompt roots, including package templates. |
+| `catalog-resources.ts` | Builds skill and prompt candidates from the Pi package resolver and alias directories for the Settings catalog. |
+| `external-skill-scan.ts` | Read-only scan of Claude Code and its plugins, Codex, Copilot, Gemini, `.agents` and project alias skill folders. Follows top-level linked skills and ignores links inside a skill. |
+| `external-mcp-scan.ts` | Read-only scan of Claude Desktop, Claude Code, Cursor, Codex TOML and OpenCode MCP configurations, with redacted targets and risks. |
+| `import-routes.ts` | Binds skill and MCP scans to their client and directory, rechecks source versions and project trust, stages skill copies under a managed root, creates MCP entries only, and refreshes the written scope. |
+| `packages-catalog.ts` | Read-only package/extension/skill/prompt/theme catalog through `DefaultPackageManager.resolve()`, merged with the runtime extension cache keyed by canonical directory, package and resource switches, install/remove/update and update checks. Internal `builtin:*` and `<inline:*` extensions never enter the cache or the list; disabled packages are read live so a switch applies without a restart. |
+| `packages-identity.ts` | One package identity for npm versions, Git refs and local paths that share a repository through linked worktrees. |
+| `session-tree.ts` | `session.getTree`, branch navigation with an optional expected leaf, fork at a completed entry (directory attach, title inheritance, unanswered-tool-call refusal, `session_before_fork` and the copy's `session_start`) and the real slash-command directory. |
+| `agent-definitions.ts` | 角色定义：`<agentDir>/agents`、受信任项目的 `.agents/agents` 与 `.pi/agents`，YAML frontmatter 与旧纯 Markdown 文件，诊断、内容版本，以及 `agents.list` / `agents.save` / `agents.remove` 共用的读写锁。 |
+| `delegation-wiring.ts` | 双插件装配：创建隐藏子智能体运行时、子会话运行时、共享开关控制器和两个扩展工厂。子会话运行时把每轮备注写入父会话队列，并通过家族花名册与条件唤醒驱动父会话。`server-wiring.ts` 只提供会话和目录的访问回调。 |
+| `delegation-config.ts` | 委派配置：按“调用值、角色值、父会话值”解析模型与 thinking，得出角色工具上限，并把它作为 `pialo:delegation-config` 条目随会话保存和读回。 |
+| `delegation-slots.ts` | 隐藏执行槽：按根会话计数，队首等待者在释放时直接接槽，取消的等待者退出队列。 |
+| `subagents-host.ts` | `Agent`, `subagent_result`, `subagent_send`, `subagent_list` and `subagent_stop`, one resolved role config per task, one execution record per run with its own ids and usage, resume into the same transcript, live progress, a bounded framed hand-back, stop attribution, four root-scoped slots, the `max_turns` limit, isolated transcripts under `<PIALO_DATA_DIR>/subagents/<parentId>/`, parent usage and cascade cleanup. A name addresses a child inside its direct parent; a stop carries the execution the caller saw. |
+| `subsessions-host.ts` | 子会话运行时：解析模型与 thinking，记录每轮备注并确认注入，跨目录构建家族花名册，执行条件唤醒，解析同家族目标并提供 `session_list` / `session_read` / `session_send`，处理 `offer` 两步流、`briefOwed` 空壳、提案启动、`hand_off_to_session` 与 `subsessionNewTaskPrompt` 自动接受；`detachSubsession` 对在线与冷盘会话追加 `kind: 'detached'` 并广播 `session.lineageChanged`；转换入口要求双开关同时开启。 |
+| `subsessions-tools.ts` | `start_session`、`hand_off_to_session`、`dismiss_task` 与同家族 `session_list` / `session_read` / `session_send` 的参数 Schema、校验与结果信封；移交仅对非子会话注册；自动唤醒回合拒绝 `user_asked`。`fresh` 简报至少 80 字符、`prompt + background` 不超过 32000 字符，`offer` 通过 `ToolResponseRegistry` 挂起并在返回前提交 details。 |
+| `subsession-notes.ts` | 每轮备注存储：`<PIALO_DATA_DIR>/subsession-notes/<parentId>.json`，每父会话 32 条 FIFO、0700/0600、拒符号链接、文件锁与原子写；`sanitizeNoteExcerpt` 清洗控制字符与尖括号/引号、把换行压成 `⏎` 并截断 400 字符。`deliveredToContextAt` 与 `wakeConsumed` 分开确认。 |
+| `subsession-roster.ts` | 跨目录家族花名册：从全量会话摘要沿谱系求家族根，跳过 `/btw`、已解绑与已归档会话，统一 `working` / `needs the user` / `idle` / `failed` / `done` 五态；花名册展示排除调用者自身，且只在回合入口的 `context` 钩子注入，不在工具循环 `toolResult` 后追加。 |
+| `subsession-wake.ts` | 条件唤醒引擎：10 秒 `needs the user` 去抖、备注与交互号两类触发源、父会话空闲与全家族非 working 前置条件、连续自动唤醒上限 5 次、用户中止/出错后停止唤醒，直到用户发言。 |
+| `subsession-handback.ts` | 同家族通信的纯格式化：默认最近 40 条（上限 500、支持 `before_entry_id` 翻页）、32 KiB UTF-8 页预算的 transcript 摘要（跳过 `toolResult`、工具调用压成单行、取消 2,000 字符单条截断、按消息粒度裁切以保持翻页游标连续），以及 `session_read` 与子→父 `session_send` 的两空格非指令边框。 |
+| `subsessions-routes.ts` | `subsession.listProposals` / `startProposal` / `dismissProposal` RPC：校验参数、调用子会话运行时并推送 `subsession.proposalsChanged`。 |
+| `subsession-proposals.ts` | `own_initiative` 提案存储：每个父会话一个 `<PIALO_DATA_DIR>/subsession-proposals/<id>.json`，0700/0600、拒符号链接、文件锁与原子写；单回合 3 张、队列 20 张 FIFO、7 天 TTL，`claimForStart` / `markStarted` / `dismiss` 提供 CAS 与幂等。 |
+| `subsession-messages.ts` | 子会话首条消息模板、移交正文与提案启动备注的纯格式化函数。 |
+| `session-fork-snapshot.ts` | 共享 fork 快照：按工具调用锚点截取父分支、过滤内部条目、补齐合成工具结果；可见子会话跳过 `session_info` 且不写隐藏边界。 |
+| `subagent-results.ts` | 读取在线或已落盘子智能体的终态报告，返回执行是否已结算；在 `turn_end` 按父会话实例、插件代次、工具调用号和报告正文确认读取后，按执行号取消待发完成通知。 |
+| `subagent-handback.ts` | Pure formatters: the two-space report frame, failure and max-turn partial progress, the 8 KiB live snapshot, `<task-notification>`, and `<subsession-event>`. |
+| `subagent-fork.ts` | 隐藏子智能体的 fork 包装：复用 `session-fork-snapshot.ts` 在派发 assistant 条目截取父分支，闭合同批悬空工具调用并写入 `pialo:subagent-fork` 边界。`displaySubagentTranscriptOf` 在详情、目标窗口和搜索里隐藏继承前缀。 |
+| `subagent-worktree.ts` | Worktree lifecycle behind a small port: resolve the base commit, create or reuse a checkout, and settle it. A clean checkout is removed; changes, commits, ignored artifacts, probe failures and late writes keep it. A cold `active` record reads as `kept`. |
+| `subagent-promotion.ts` | `subagent.promote`：把已结算的子智能体转成普通子会话。预留固定目标 ID，副本在暂存目录逐条写入并跳过 `pialo:delegation-config`、`pialo:subagent-*` 与 `pialo:session-lineage`，写完一次 rename 落位，谱系随副本保存。保留的工作树是副本的目标目录。 |
+| `background-commands.ts` | `background_command` 的 start/list/output/stop：每会话 8 个活跃槽位，按完成顺序保留最近 20 条，4 KiB/40 行尾部缓冲，一次结算，完成通知与进程组清理。命令快照带启动时的规范化目录。 |
+| `resources-routes.ts` | 会话资源快照、子智能体 transcript/stop，以及后台命令的 output/stop RPC。stop 等待结算，超时返回 `SESSION_BUSY`。 |
+| `governance-routes.ts` | Project trust, skills, packages and session-tree RPCs. Every package mutation publishes `catalog.changed` for its scope, except the two plugin switches that the delegation wiring already publishes. |
+| `todos/`, `todos-routes.ts`, `todos-host.ts` | 会话级 Todo 列表：分支派生、`TodoWrite` 工具、面板的只读 RPC，以及把它们装配进宿主的对象。契约与不变式见 `todos/DOCUMENTATION.md`。 |
+| `render-later-store.ts`, `render-host.ts` | `answerLater` 页面的持久化与投递：`render-later-pages.json` 的串行原子写入、`render.laterList`/`render.laterAnswer` 的数据来源，以及会话空闲时的失败重投。页面状态是 `@pialo/contracts` 的 `LaterRenderPage`。 |
+
+## Invariants
+
+- 编辑历史消息时，导航和随后提示词各自校验预期叶节点。提示词允许叶节点之后的模型、思考级别与会话标题记录；其他记录或活跃回合阻止提交。树导航期间宿主拒绝并发输入和模型变更。
+
+- 后台命令只发布启动、终态和清理三个变化点。日志写入内存尾部，不触发资源快照或状态写入。`truncated` 在写入同一数据块时置位，终态快照自带该标志。
+
+1. **Environment before Pi.** `applyLoginShellEnvSnapshot()` runs first,
+   `applyHostEnvironment()` runs immediately after it, and only then may a Pi
+   value be constructed. No module calls `getAgentDir()` at module evaluation.
+2. **The Pi environment file is separate.** `/api/environment*` owns
+   `environment.json`; this host owns `pi-environment.json`. Neither writes the
+   other. `PIALO_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS` and
+   `PI_CODING_AGENT_DIR` are reserved and cannot be set by the file.
+3. **One settings factory.** All Pi settings come from `createPiSettings` in
+   `settings-view.ts`, enforced by `pialo/single-pi-settings-factory`. Session
+   settings override image resizing and cache warming on the instance so a Pi
+   `reload()` or `save()` cannot restore Pi's defaults.
+4. **Directory is the scope.** Every session lookup is keyed by a directory
+   normalized through `validateDirectoryPath()` (realpath). The host never
+   carries a workspace id, so `/var` and `/private/var` name one directory.
+5. **Images are references, not files.** The host never writes a copy of an
+   image. A message image becomes `RefImage`; the base64 string is kept in a
+   bounded LRU, and a cache miss rescans the live session. Deleting a session
+   installs a tombstone, which makes the image 404 immediately. Image responses
+   carry `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`
+   and `Content-Security-Policy: sandbox; default-src 'none'`.
+6. **Every socket is authenticated by the existing chain.** The gateway reuses
+   `isOpaqueOriginRequest`, `isPasswordlessSocketOriginAllowed`,
+   `uiAuthController.ensureSessionToken` and `isRequestOriginAllowed`. A URL
+   token opens `/api/pi/ws` and `/api/pi/images/<session>/<sha256>` only.
+7. **A replay is exactly one execution.** The fingerprint covers method, params
+   and session id. Per-client limits are 512 live, 2048 tracked and 16 MiB; the
+   global limits are 256 clients and 64 MiB. Evicted settled results stay
+   tracked but unretained, so a retry reports `REQUEST_REPLAY_UNRETAINED` rather
+   than running twice. A `safeReplay` welcome tells the client that IDs in its
+   resume frame can only read retained results. An expired or evicted namespace
+   returns `REQUEST_REPLAY_UNRETAINED` and the client refreshes authoritative state.
+8. **Slow consumers cannot grow memory.** Every outbound frame is measured after
+   serialization (UTF-8, escaping included) against 16 MiB: pushes shrink their
+   long strings first and keep their identity, RPC replies shrink or return a
+   typed small error, and a single transcript message is capped at 8 MiB while
+   its tool-call group stays on one page. Outbound data over 256 MiB quarantines
+   the socket, a `drain` listener or the 1 s reconciler closes it once empty, and
+   a socket that never drains is terminated after 30 s. Held snapshots carry a
+   32 MiB byte budget; exceeding it closes the connection with 1013 after a
+   warning, so the client reconnects and re-reads. A socket with buffered frames
+   cannot answer pings in time, so the heartbeat reads progress instead: a
+   falling buffer or a drain resets its clock, and only 120 s without progress
+   closes it with `1013`. A heartbeat timeout therefore means a socket with an
+   empty buffer stopped answering.
+9. **Shutdown is ordered and bounded.** Cancelling provider logins starts
+   shutdown. The gateway stops accepting upgrades and terminates its sockets,
+   including replaced connections, while MCP sign-ins, subagents and background
+   commands shut down. MCP aborts probes in preparation and releases pending
+   input. Subagents recheck cancellation after loader and session creation, and
+   a POSIX background group that remains alive receives `SIGKILL`. Session
+   shutdown uses a 3 s per-session budget. The host then settles credential
+   writes and resets images. Pi 1.5.2 waits for pending writes and absorbs their
+   failures. The host reports deadline expiry and visible rejections. An isolated
+   OAuth rotation test rereads `auth.json` after settlement.
+10. **Deletion is recoverable.** A transcript is moved to the OS trash. When the
+    trash fails the tombstone is removed and the session stays, so a failure
+    never becomes a permanent delete.
+11. **A saved model is never silently replaced.** When the model a transcript
+    names is unavailable, the session attaches without a model, the summary
+    reports `model: null`, and runs are refused until `session.setModel` picks
+    one explicitly.
+12. **Login capability is the provider's own.** `loginSupported` comes from the
+    provider's `auth.oauth` / `auth.apiKey.login` surface, and
+    `provider.loginStart` refuses a method the provider does not offer.
+13. **An import is a copy from a verified source.** A scan stores the source
+    path, version and base directory on the host. `import.runSkills` rechecks
+    the client, directory, version, target absence and project trust before
+    writing; the target folder comes from `skillImportSlug` in
+    `@pialo/contracts`, which the settings UI also uses to mark candidates
+    that would collide. The copy goes into a staging directory under the
+    managed root, skips symlinks inside the skill, enforces the entry,
+    attachment, total and file-count bounds, and is renamed into place only
+    after every file passes. A failed item leaves the target untouched and the
+    other items continue.
+14. **An MCP import is create-only.** `import.runMcp` rechecks the scan client,
+    directory, source version and project trust, then calls `addServer` for
+    each candidate. A same-name target is skipped, project candidates with
+    credentials or `auth` are failed, and the status returned to the client is
+    the authoritative user or project projection.
+15. **An MCP probe is temporary.** `mcp.testServer` reads one saved entry,
+    rechecks its effective fingerprint, enable state, scope and project
+    trust for project-scope entries, connects with a fresh client, lists tools,
+    and closes the client and child process. It never opens OAuth, writes a tool
+    grant or reuses a chat connection.
+16. **Package identity is the switch key.** npm versions, Git refs and local
+    paths in linked worktrees resolve to one identity, so a disable written
+    under an older source still applies. Enabling removes every stale key for
+    the same identity. Update checks cache a successful result for five
+    minutes per directory and `force` bypasses it; package changes clear it.
+17. **Top-level resource switches reach the runtime.** `builtin:tool-search` and
+    `extension:<path>` switches are stored in `pi-trust.json`; `builtin:mcp` has no
+    switch and is always mounted. The extension host filters loaded extensions by
+    the same scope rule the catalog uses, and the catalog lists every local file
+    `DefaultPackageManager.resolve()` finds, disabled ones included, so Settings
+    can show and re-enable them.
+18. **An MCP entry follows its user base, `.pi` trust gates project entries, and config errors are per file.**
+    Enabled user servers connect across all projects without per-project approval,
+    and project `.pi/mcp.json` entries connect once the project's `.pi` resources
+    are trusted (`piResourceTrust === 'granted'`). A project entry that only overrides fields inherits the user server, so the
+    user global switch holds for both: the `mcp-grants.json` global override,
+    else the user declaration's `enabled`, default on. A project entry with its
+    own `command` or `url` is independent: `globalEnabled` is `true` and only
+    the directory switch and its own declaration apply. A directory switch wins
+    over the declaration's `enabled`; a project enable request is refused while
+    the user base is off. Project overrides and tool grants in `mcp-grants.json`
+    use `resolveProjectStorageDirectory`, so linked worktrees share the primary
+    worktree's switches and grants while reading each checkout's own `.pi/mcp.json`.
+    `mcp.status` reports `globalEnabled`, and a client
+    that reads a snapshot without it treats the global state as unknown instead
+    of writing a project switch. `mcp.setServerEnabled` takes an explicit
+    `global` or `project` scope, validates a global target against the user
+    config and a project target against the directory's effective entries, fans
+    out `mcp.status` and `catalog.changed` to active linked worktrees of the
+    same primary checkout, and publishes `catalog.changed` for the written scope.
+    `mcp.status` reports `configErrors` for each unreadable config and keeps the
+    entries from the healthy file. Mutations and `mcp.getConfig` still refuse a
+    broken target. A leading UTF-8 BOM is accepted. Legacy `approvals` entries
+    in existing `mcp-grants.json` files are ignored cleanly on read.
+19. **Managed documents are rooted and versioned.** `skills.*` and
+    `prompts.*` writes resolve an id against the current candidate list, stay
+    inside `<agentDir>/skills`, `<agentDir>/prompts`, `<directory>/.pi/skills`
+    or `<directory>/.pi/prompts`, refuse symbolic links on the path, require
+    the mtime returned by the read, and verify project trust before a project
+    write. Package, alias and built-in entries are read-only. A successful
+    write reloads the affected sessions and publishes `catalog.changed`.
+20. **The global switch wins over project switches.** Global disabled ids and
+    per-project overrides live in `pi-trust.json`. A user or built-in skill is
+    enabled only while its global id is on and its override allows it, with
+    `null` meaning inherit. A project override never reopens a globally closed
+    skill: the settings list and session admission read that one rule from
+    `skillSwitchState`, and a project enable request is refused while the
+    global id is off. The stored override stays for when the global id comes
+    back, and enabling a shared skill in a project clears the override instead
+    of writing `true`. Trust decisions are separate: they still gate project
+    and alias skills, and a package switch still controls package skills.
+21. **A built-in skill is known by its folder.** The skills under
+    `server/built-in-skills/` (`BUILT_IN_SKILL_DIRS` in `skills-governance.ts`,
+    copied into the build by `build-server.mjs`) load as `scope: 'builtin'`,
+    read-only, with the id `builtin:<name>`, so the global and project skill
+    switches can turn them off. They are recognized by path: Pi never marks a
+    skill it loads from disk as `source: 'builtin'`, because the resource
+    loader recomputes every skill's `sourceInfo` from its path, and that
+    mapping only knows the agent and project folders.
+22. **A session's todo list follows the session.** One in-memory service
+    backs the agent tool and the panel route, so both see the same
+    revision and the same serialized write queue. The list is derived
+    from the session branch on a cold read and rebuilt after a restart,
+    so there is no separate todo file to migrate or clean up. A failed
+    or unfinished `TodoWrite` is skipped in favour of the previous
+    success. Every item `completed` clears the active list, while the
+    tool result keeps the full list for the transcript. Deleted sessions
+    answer `SESSION_NOT_FOUND` and their cached list is dropped.
+    `TodoWrite` exists only while `agentTodosToolEnabled` is on; turning
+    it off removes the tool and stops the reminders.
+21. **A title has one source of truth per step.** The first prompt writes its
+    text as `first_input` before the turn starts and starts one model title in
+    parallel, and a manual rename writes `manual` through the same per-session
+    lock. Generated writes use compare-and-set against the stored source and the
+    displayed name, so a rename or an edited first message wins. A failed
+    generation keeps `first_input`; the attempt is persisted so a restart does
+    not spend the model again.
+22. **A listed summary carries the Pialo state the transcript lacks.** The
+    transcript has no archive stamp and no completion receipt, so the disk
+    stamps both on every listed summary from the archive index and the
+    lifecycle store, for attached and cold sessions alike; `getMessages`
+    stamps its summary the same way. A client that restarts therefore lists an
+    archived session as archived and a read session as read. When the archive
+    index cannot be read, `list` fails with `INTERNAL_ERROR` instead of listing
+    archived sessions as active; `getMessages` still opens the chat and omits
+    the stamp, because the transcript does not depend on the index.
+23. **The global Pi settings file has one writer.** `writeHostPiSettings`,
+    `writeDefaultModelSetting` and `writeCacheWarming` share a process-wide
+    queue and the `.pialo.lock` lock, re-read `settings.json` inside the lock,
+    merge only their own keys and atomic-replace the file. An external edit made
+    before the lock and unrelated fields such as `compaction.modelOverrides`
+    survive. A file that is present but unparseable fails the write with its
+    method's write error and is never replaced; reads return an error instead of
+    Pi defaults.
+24. **Codemode mounts through Pi.** `mcp-host.ts` always registers
+    `builtin:codemode` as a builtin factory. Pi's `DefaultPackageManager`
+    decides whether it loads from the global and trusted-project
+    `extensions` overrides, and `session-manager.ts` activates the loaded tool
+    unless `defaultTools` names `-codemode`. Creating, attaching and reloading a
+    session each repeat that one decision.
+25. **A role file is read by precedence and saved by version.** A project's
+    `.agents/agents` overrides its `.pi/agents`, which override
+    `<agentDir>/agents` and then the built-in roles. Files of an untrusted
+    project are not read, and a symbolic link anywhere on a path is never
+    followed. A file that cannot be read or parsed only produces a
+    diagnostic, and a request that names a role whose invalid file outranks
+    the effective definition fails instead of falling back. A save compares
+    the SHA-256 of the content that was read and leaves the disk unchanged on
+    a conflict. A rename writes the new file, then removes the old one, and
+    withdraws the new file when the removal fails. A remove addresses a
+    file-backed role of its own scope by name, compares the same hash, and
+    removes only that file; a role of another scope or a name with no file
+    is refused. Reads, saves and removes share one
+    lock in the data directory. A definition is addressed by its source id;
+    the client never supplies a path to write or remove.
+26. **A delegated run is fixed before it starts.** Every parent turn reads
+    the role definitions once; the role announcement and the argument
+    parsing of that turn use the same snapshot. Model and thinking each
+    resolve from the call, then the role, then the parent session. A model
+    is written as `provider/modelId` and must be available. An unknown
+    role, an invalid definition or a role of an untrusted project fails
+    before a record is created. The result holds declarations and resolved
+    values only. A session created with it saves the config as a custom
+    entry, which is read back when the session is reopened.
+27. **A role's tool ceiling holds at the call boundary.** Each turn starts
+    by removing tools outside the ceiling from the active set, and every
+    tool call outside the ceiling is refused, including a call that
+    another tool makes through `executeTool`. The roles named `Explore`,
+    `Plan` and `reviewer` stay read-only under any definition: their
+    allowed set is the built-in read-only tools, narrowed only by the
+    role's own `tools` list. Any other definition cannot grant a tool the
+    parent session does not have active.
+28. **A role dropped from the built-in list still names its old records.** A
+    transcript written before the role summary entry carries the role prompt
+    as its first user message. `inferRole` matches the current built-in
+    prompts first, then the prompts of the removed `scout`, `planner` and
+    `worker` roles, so an old record keeps its own name. A prompt that
+    matches neither is labelled `General-purpose`. The removed roles are not
+    selectable again.
+29. **The role catalog rides in the conversation, not the system prompt.** A
+    turn announces the catalog only when the branch carries no announcement
+    or a role changed since the last one. The announcement is a hidden
+    custom message whose `details` carry every role's signature; the system
+    prompt keeps only the fixed delegation guidance, so a role change cannot
+    invalidate the cached prefix. The last announcement is read back from
+    the session branch, so reopening a session does not repeat it and an
+    unchanged turn adds nothing.
+
+## Wire surface
+
+会话切换模型或思考级别后，宿主通过 Pi 事件同步模型和级别。
+会话摘要也包含这两个字段，客户端可以在重新载入时恢复当前值。
+
+`@pialo/contracts` defines protocol version 1, the shared RPC methods and
+push channels, and the frame shapes. The gateway accepts `WsRequest`, `WsAck` and
+`WsResume`; everything else is answered with a typed `WsResponse` carrying one
+of the compact `WsErrorCode` values. Parameters are parsed per method by zod;
+the inbound frame itself is parsed before dispatch and a malformed frame never
+throws out of the socket handler.
+
+Prompt, steer and follow-up confirm when Pi accepts the input
+(`preflightResult`), not when the run finishes. `session.state` carries the
+derived completion and its unread flag; `session.acknowledgeCompletion` writes
+the receipt. `SessionSummary.state` repeats that record on listed summaries,
+and `SessionSummary.archivedAt` is present only while the session is archived:
+a restored session omits it, exactly like one that was never archived.
+
+## Deliberate choices
+
+### 后台命令的进程边界
+
+宿主只确认它管理的进程组。Windows 没有进程组信号，宿主以 shell 的退出作为整棵进程树结束的依据：`taskkill /T` 之后 shell 仍在就按同一预算升级到 `/T /F`，shell 退出后不再跟踪树里的其他进程。自然退出时，继承了 stdout/stderr 管道的子进程随命令一起结算，管道关闭或 shell 退出后 1 秒预算到期都会写终态。把输出重定向到文件、或用 `setsid`/`nohup` 另起进程组的子进程在 shell 退出时结算，宿主不再跟踪。主动停止和清理另有规则：必须确认进程组已经消失才结算，否则 `stop` 返回 `true` 时后台进程可能仍在运行。两种规则共用一个 `canSettle` 判断，`requestedStop` 只放行进程组已消失的情况。另一种做法是永远按进程组存活判断，但那会把已经脱离的进程算进槽位和停止等待，用户看到一条永远不结束的命令。代价是脱离的子进程需要用户自己清理。
+
+### 启动失败与结算只发生一次
+
+`start` 先占槽位，收到 `spawn` 事件才返回 `commandId`。同步抛错、`error` 事件和退出共用一个 `record.settled` 标记，失败时删除记录并清空子进程引用。另一种做法是乐观返回 ID，但工作目录缺失时工具会报告成功，槽位也会泄漏。
+
+### 停止、会话销毁和宿主关闭共用终止操作
+
+三者对同一记录调用 `startTermination`，共享已发出的 TERM 信号和 KILL 升级，每个调用方按自己的预算等待 `settled`。确认进程组已经消失的终止留在记录上，后来的停止请求复用它，不再向已经消失的进程组发信号；没有确认退出的终止被清除，再次请求会重新发信号。宿主关闭对超时的记录再发 `SIGKILL`，但只发给仍然存活的进程组，排空日志的记录只等结算。记录的公开状态保持 `running`，直到结算。停止成功后记录保留到结算完成，超时的记录留在表里供再次请求。单会话 `dispose` 在超时后仍等待 Pi 拆解完成并执行收尾，但不在调用方之后抛错。目录销毁让每个会话在拆解完成后立即执行自己的收尾，全部收尾后才删除工作树，一个会话的 `abort` 卡住不会挡住其他会话的收尾；收尾失败会阻止工作树删除，重试只重跑收尾。
+
+### 用户输入的显示数据
+
+Pi 用展开后的文本运行模型。`prompt-display.ts` 在 Pi 生成用户消息时按对象绑定原始输入和结构化引用，实时事件只在发往 UI 时加上这些字段。历史把显示数据写在用户消息前的自定义条目中。会话从该消息分叉时也会带上对应条目。显示数据缺失或写入失败时，历史仍可读取用户消息。Pi 的开始回调在延迟提交实际开始时绑定显示数据。排队请求在 Pi 实际入队时更新跟踪记录。图片名按归一化后仍保留的图像内容匹配，避免缺失一张导致后续名称错位。
+
+### 排队消息的时间戳
+
+Pi 在用户提交时创建 steer 和 follow-up 的消息对象，两者要等到 agent loop 的边界才真正进入对话。宿主在 `message_start` 时把这条消息的 `timestamp` 改成投递时刻，实时事件和 session 文件因此都记录投递时刻。
+
+另一种做法是在 UI 侧按到达顺序排序。历史回放同样按 `time.created` 排序，只改实时路径会让重新打开会话后回到错位状态。改在宿主也覆盖了 `time.created` 之外的用途，比如回合耗时统计的起点。代价是这个值与 Pi 自身的时间戳语义不同，所以只在记录里的那一个对象上改一次，投递完成后立刻移除。
+
+- **Titles use the first prompt, then one parallel model call.** The first
+  prompt is an immediately readable title, so a new session never waits on a
+  model. As that turn starts, one request with the session's own model runs in
+  parallel and replaces the title with three to seven words when it arrives; the
+  prompt tells the model to summarize the request and never answer it. The
+  alternative, naming through the agent's tool loop, needs the agent to remember
+  a second job and leaves the session untitled when it does not. A per-session
+  lock and the persisted source make a manual rename final.
+- **Default model order.** The host does not copy Pi's private
+  `defaultModelPerProvider` table. It offers each provider's first available
+  model from Pi's catalog, which is the same first pass Pi's own initial model
+  selection makes, and never goes stale when the catalog changes. A session
+  whose saved model is unavailable keeps `unavailableSavedModel` set: the wire
+  reports `model: null`, every run, steer, follow-up, compact and reload is
+  refused with `MODEL_UNAVAILABLE`, and only `session.setModel` clears the gate.
+- **Cache warming authority.** Session settings read the configured value
+  through an mtime-stamped re-read of Pi's global `settings.json` (the file is
+  re-read when its mtime changes): an unset file yields `streaming`, an explicit
+  `off`/`streaming`/`idle` is honoured, an invalid value falls back to
+  `streaming`, and a change written by `host.cacheWarmingSet` reaches running
+  sessions at their next decision point.
+- **Settings writes re-read under the lock.** Pi's `FileSettingsStorage` is not
+  exported, and a read outside the lock would overwrite an edit another process
+  made between the read and the replace. The host therefore takes the shared
+  `.pialo.lock`, reads the current file, applies only the requested fields and
+  replaces the file atomically. The in-process queue keeps this host's own
+  writers from interleaving those steps.
+- **Codemode is a builtin factory, not a host switch.** The host has no second
+  opinion about whether Code Mode is on. Pi's package resolver already owns the
+  `!`/`+`/`-` override order for the global and trusted-project settings, so the
+  host only registers the factory and activates what the resolver actually
+  loaded. Deciding again from `settings.json` would let the two states disagree
+  after a reload.
+- **Server fallback strings.** `model.setServerFallback` accepts `provider/id`
+  (or an id of the same provider) up to three entries, resolves them against the
+  catalog, and writes the full entries Pi's schema needs, including cost.
+- **Image routes.** `server-wiring.ts` builds the handler; `feature-routes-runtime.ts`
+  mounts it after the authenticated `/api` middleware and before `setupProxy`.
+- **Concurrent attachment.** Two callers attaching the same disk session share
+  one open through an in-flight map, so a transcript is never opened twice.
+- **Queue restore on abort.** `session.abort` drains the queue twice — before
+  the abort and after the run settles — and merges both passes, so messages
+  queued while the abort was in flight survive as restored content.
+- **已提交的 steering 消息移出输入框队列。** Pi 在下一个可交付时机前持有这些消息。宿主在 Pi 确认入队的事件中记录提交标记。输入钩子在独立上下文中运行，钩子触发的其他输入不会继承标记。按索引移除条目时使用公开的队列顺序，重放已提交的输入时保留标记和 Pi 已接纳的内容。压缩前清理队列时，若仍有已提交的消息等待交付，宿主拒绝清理。停止当前运行时，宿主仍可把尚未交付的消息恢复到队列。
+- **宿主通知由 Pi 管理。** 流式期间，`sendHostMessage` 传入 `triggerTurn: false`，Pi 在当前回合结束时写入通知。会话空闲时，唤醒类通知（子智能体完成、`<side-sessions-event>`）使用 `followUp` 和 `triggerTurn: true` 启动一轮请求，并在收到 `agent_start` 后立即返回，避免阻塞唤醒队列（在 Pi 的 `agent_settled` 回调窗口内由 Pi 排入回调后启动并立即返回）；启动前失败仍抛出以便调用方回滚状态。后台命令完成通知使用 `nextTurn` 等待下一条用户输入。删除排队消息时重放宿主通知会导致重复投递。
+- **Frame budget on the serialized envelope.** A character count misses JSON
+  escaping, and a per-field check misses the envelope and summary around a page.
+  The gateway therefore measures `Buffer.byteLength` of the exact frame it sends
+  or caches, and truncation keeps keys, order, IDs and terminal event types.
+  Transcript pages fit a whole tool-call group at once so a text cut can never
+  separate a `toolCallId` from its result.
+- **A buffered socket is not a dead socket.** Pongs queue behind frames, so a
+  client that stops reading looks like a heartbeat timeout. A socket that is
+  still moving bytes resets its progress clock whenever its buffer shrinks or
+  drains; only a backlog that makes no progress for 120 s is closed, with `1013`
+  and its own log, which is distinguishable from a dead peer.
+- **Held snapshots have a byte budget, not a count.** Snapshots coalesce per
+  session and stream, so a count says nothing about memory. The budget drops the
+  queue and closes the connection with `1013` when a paused client would need
+  more than 32 MiB of them; the client reconnects and re-reads instead of
+  rendering a silently incomplete stream.
+- **Why the AGENTS editor follows Pi's candidate order.**
+  `DefaultResourceLoader` loads the first existing file among
+  `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` and `CLAUDE.MD`,
+  and an `AGENTS.md` next to an override never reaches the agent. The Settings
+  editor resolves the same list on every read and write, so it edits the file
+  that the next session actually loads. A fixed `AGENTS.md` would write text
+  that Pi ignores, and would create a file that shadows an existing
+  `CLAUDE.md`. A candidate the process cannot read is skipped the way Pi skips
+  it. When nothing exists the editor targets `AGENTS.md`, and a save creates
+  it.
+- **The editor writes the comparison content, not its own memory.** A `PUT`
+  carries `expectedContent`, the text the client read. The server re-reads the
+  resolved file and answers `409` when they differ, which turns a concurrent
+  edit in another window or editor into a visible conflict. The file is never
+  deleted when the content becomes empty: an empty context file is valid and
+  keeps the user's chosen name.
+- **The request envelope allows 8 MiB for two 1 MiB documents.** The
+  body-parser limit applies to the JSON envelope, so a save of a 1 MiB file
+  carries both the new content and the content it replaces, plus escaping.
+  The middleware accepts 8 MiB and the route enforces the 1 MiB document limit,
+  the same limit the behavior settings field uses.
+- **A symlinked context file is written through its target.** Dotfile managers
+  link `AGENTS.md` into the agent directory, and Pi reads through the link. The
+  editor resolves the same link before its atomic replace, so a save updates
+  the managed file and leaves the link in place. The peer stores for skills,
+  prompts and trust files refuse symlinks because they create new documents
+  inside a root; this editor edits the context file the user already chose.
+- **Why the skill scan follows top-level links.** Link managers install a
+  skill directory as a symlink in `~/.claude/skills` or `~/.agents/skills`, so
+  skipping every link left those installs invisible. The scan resolves an
+  entry's link once to decide whether it is a skill directory or a markdown
+  file, then reads through it and deduplicates by real path. A `SKILL.md` that
+  is itself a link, a dangling link and a link inside a skill are still
+  ignored, and the copy step skips every link inside the copied tree, so an
+  import cannot pull in a file the skill does not contain.
+- **Why skill switches live in `pi-trust.json`.** The same file already owns
+  project trust and disabled packages, so one write path keeps the Settings
+  snapshot and session admission consistent. The alternative, a separate
+  settings file, would let the two disagree during a partial write. Global
+  switches store disabled ids; project switches store a boolean override or
+  remove the key to inherit.
+- **Why the managed list uses the package resolver.** `loadSkills` keeps only
+  the winning entry for a name, but Settings must show same-name entries that
+  were shadowed and package or `.agents` skills that the loader omits. The
+  catalog therefore resolves every resource path first and applies the same
+  precedence ranks Pi uses. `skills.list` reads `effective` entries from the
+  same `catalog.skills.listManaged` snapshot so the chat UI catalog matches
+  Settings, including package skills, while `admittedSkills` scans ancestor
+  `.agents/skills` (stopping at the Git repo root) and `~/.agents/skills` with
+  identical `user-agents:` / `project-agents:` IDs so trust and switches align.
+- **The fork title is read before the branch file is written.**
+  `SessionManager.createBranchedSession()` switches the opened manager to the new
+  session, and a rename made after the fork point is not on that branch. Reading
+  the source title afterwards would inherit the title as it was at the fork
+  point. The handler therefore resolves `resolveForkTitle(title,
+  source.getSessionName())` first, then writes the branch and appends the
+  resolved name to the new session.
+- **Fork refuses a branch that ends in an unanswered tool call.** The branch is
+  checked with the same last-assistant tail rule `session-repair.ts` uses. A new
+  session opened on such a branch would otherwise get a fabricated tool result
+  from `repairDanglingToolCalls`, which reports an error that never happened.
+  `session.getTree` also returns the nearest safe fork entry so `/btw` can omit
+  an unfinished tool call while preserving the latest safe conversation.
+- **Fork emits two of Pi's three fork events.** The handler emits
+  `session_before_fork` on the source session before it writes the branch file,
+  with `position: "at"` because the fork point stays on the copy. A handler
+  that returns `cancel` makes `session.fork` answer
+  `{ session: null, cancelled: true }` and no file is written. The copy is then
+  opened with `session_start` of reason `fork` and `previousSessionFile` set to
+  the source, so an extension can treat it as a fork. `session_shutdown` is not
+  emitted: Pi sends it because `fork()` replaces the current runtime, while the
+  host keeps the source session alive, and a shutdown there would make
+  extensions drop state that session still uses. The start event comes from the
+  copy's own header: `SessionManager.createBranchedSession()` writes
+  `parentSession` into it, `openManager()` reads it back and builds the event,
+  and `attachOnce()` passes it to `createAgentSession()`. The fork handler
+  therefore passes nothing extra, and a copy reopened later from the session
+  list starts with the same `fork` reason.
+- **A deferred trust review stores item names, not a flag.**
+  `project.deferTrustReview` records the current pending `.pi` categories and
+  alias skill names per project. The banner stays hidden only while every current
+  pending item is in that snapshot, so an added resource reopens the review; a
+  boolean would hide a new untrusted resource forever. The snapshot is overwritten
+  on each deferral, so it cannot grow without bound. Legacy `deferred.mcpServers`
+  fields in older `pi-trust.json` files are ignored on read.
+- **Session metadata rides the summary and one write method.**
+  `session-metadata.json` holds Pialo's own session fields, kept apart from the
+  Pi transcript so a Pi rewrite cannot drop them: the btw parent and child link,
+  the takeover time of an operator child, and the title source. `session.list`
+  and `session.getMessages` carry the record on the summary, and
+  `session.updateMetadata` merges a patch into it. The reader is injected into
+  session summaries rather than written into the transcript because the same
+  record serves sessions that are only on disk, which the host never opens. A
+  patch merges recursively and `null` deletes a key, matching RFC 7386. A
+  writer may supply its previous record: the store compares it and merges in
+  one mutation, so a stale writer can retry. The host broadcasts successful
+  writes, and holds the session tree lock while checking that the session exists
+  and writing its metadata. Failed metadata reads mark the summary unavailable
+  while leaving the transcript readable. Deleting a session drops its record: without
+  that the file would only grow, and a reused id would inherit a stranger's
+  metadata.
+
+## Tests
+
+`server/lib/pi/*.test.{ts,js}` covers the state derivation, settings overrides, host
+environment, JSONC model writes, image projection and serving, event projection,
+session repair, replay cache, held snapshots, backpressure, the WebSocket
+gateway, the session manager, and the six Anthropic SSE regression cases. The
+three-runtime smoke test is `packages/web/scripts/smoke-pi-node.mjs`.
+
+## 内置插件切换
+
+- `builtin:subagents` 与 `builtin:subsessions` 是两个独立开关。`pi-trust.json` 在迁移标记缺失时把旧 `builtin:subagents` 的禁用态映射给 `builtin:subsessions`；只有写入内置开关时才物化两个状态并写下 `subsessionsSplitMigrated`。
+- `builtin:tool-search` 只接受全局开关。读路径忽略历史项目覆写，目录无论是否打开项目都返回这个条目。`builtin:mcp` 没有开关：它始终挂载，`isResourceEnabled` 对它始终返回 `true`，`packages.setResourceEnabled` 对它返回 `INVALID_PARAMS`。这样旧版本里关过 `builtin:mcp` 的用户升级后不会卡在无法重新打开的状态；服务器的启停和配置由 MCP 设置页负责。
+- 本地扩展的作用域只有一条规则，目录和扩展宿主共用：扩展文件位于当前项目目录内且不在 agent 目录下时是项目级，否则是用户级。用户级扩展的开关写全局 `disabledResources`，写全局时顺带清掉各项目里残留的同名覆写，旧版界面留下的项目级脏数据不会再把界面和运行期状态分成两份。
+- 包的启停每次都从 `pi-trust.json` 现读，不缓存在目录实例里，所以切换后 `packages.list` 和 `packages.checkUpdates` 立即反映新状态。
+- 插件目录保存全局目标后才通知会话。宿主在同一次写入序列内暂停已附加会话的输入，并在每个会话进入空闲时重载资源。两个开关共用一条 per-session 重载屏障：每个开关各自记录代数与失败，连续切换合入同一次串行重载，一个开关失败不改写另一个开关的状态。设置状态在隐藏任务停止和会话重载结束后更新。某个会话失败时，其余会话继续生效。失败的会话保留待发输入，重试沿用已保存的目标值。
+- Pi 会在 `agent_settled` 之前读取跟进消息。切换时宿主通过公开队列入口取回未消费的输入，保留顺序、通道、ID、图片和显示数据。重载后恢复输入。已经发出的请求按原工具和提示词完成。
+- 关闭时立即拒绝新派发并停止未完成的子智能体。先前设置代次的迟到结果仅供历史查询。后台通知先留在宿主，直到父会话空闲且插件仍可用。关掉再开启后，模型可查原父会话范围内仍在内存或已落盘的记录。
+
+## 搜索读取入口与子代理持久化
+
+`readSessionTranscript(directory, sessionId)` 返回完整展示投影和版本。在线会话直接读内存分支，离线会话通过 `sessionDisk.openManager` 打开同一个投影入口。`subagent.readTarget` 接受直接父会话、子代理和目标条目，在线优先内存，重启后从 `<dataDir>/subagents/<owner>/*.jsonl` 回读，按帧预算返回目标附近的有界窗口。两条路径都校验真实路径和会话归属。
+
+`subagents-host.ts` 在派发时立即生成稳定的 `childSessionId` 和本次执行的 `executionId`，把 `session_info`、`pialo:subagent` 摘要与 `pialo:subagent-execution` 起始边界一起写进子会话文件；摘要带本次执行解析后的 `model` 与 `thinking`（直接取自 `ResolvedDelegationConfig`），冷读时从最近一条摘要取回，所以续跑换了模型后显示的是新模型；结算时追加同一执行号的结束边界和最终摘要。每次执行都能按 `executionId` 定位，费用与 token 只统计本次执行边界内的助手消息，续跑不会重复累计。`subagents-persisted.ts` 负责在进程重启或父会话 dispose 之后从 `<dataDir>/subagents/<owner>/*.jsonl` 安全回读（没有执行记录的旧版 `.jsonl` 仍按原有方式推断），供 `session.resources`、`subagent.list` 与 `subagent.transcript` 返回完整历史，而 `hasBackgroundWork` 仍只检查内存中的活跃任务。已落盘但已无活跃执行的 `queued`/`running` 记录显示为 `interrupted`。
+
+四个执行槽按根会话计数，`rootSessionId` 把普通子会话映射到它的父会话，因此父会话和它的子会话合计四个。槽位释放时直接交给队首等待者，活跃数不变，新请求不会插到等待者前面；排队期间取消的执行退出队列，不占槽，也不发起模型请求。
+
+## 子智能体报告与续跑
+
+后台 `Agent` 的结果正文和完成通知都提供 `childSessionId` 与 `executionId`，供模型调用 `subagent_result`。模型接口可能只发送正文，独立的工具元数据可供客户端使用。完成通知在父会话空闲时启动一轮请求。这轮请求期间积累的报告等它结束后继续投递。
+
+`subagent_result` 返回已结算执行的最终报告时，宿主在父会话本轮工具结果写入 transcript 后确认这份报告已被模型读取，并按执行号取消排队中的同一份完成通知。确认只接受当前父会话实例、当前插件代次、未被中断、模型上下文中的正文与登记报告一致的读取；读过运行中进度、工具结果被扩展改写或读取失败时，通知照常投递。已经交给 Pi 的通知不受确认影响。确认记录只存在于当前父会话实例；插件关闭会清空待发队列与确认记录，重启后既不补发通知，也不恢复确认。
+
+`subagent_result` 和前台 `Agent` 只把本次执行最后一个助手回答交给父模型，报告超过 16 KiB 时截断并说明全文在记录里。完整工具日志留在子会话 transcript。`subagent.result` 按执行号读取任意一次执行，省略执行号时读最近一次；没有执行记录的旧 transcript 返回整段历史的最后一个助手回答。
+
+`subagent.resume` 在持有源声明时追加一次新执行：复用原会话、历史、角色快照和模型，允许本次显式覆盖模型与 thinking。父会话当前激活的工具更少时，继承型角色的已保存上限随之收窄，只读角色保留保存的白名单并丢掉内置只读名单之外的名字。源仍在运行、缺少保存的角色配置、已转为子会话，或同一源已被另一请求持有时拒绝。每次执行的用量写进父会话 usage 条目，note 是执行号，重复结算不会再加一次。
+
+`start_session` 创建一个持久、可交互的子会话。操作记录放在 `delegation-operations/`，以父会话 ID 与工具调用 ID 的哈希命名，并复用原子写入和文件锁。阶段依次是 `reserved`（已分配子 ID）、`ready`（会话可重开且谱系已保存）、`admitting`（约定由此 ID 执行首条任务）、`accepted`（普通队列已接受）、`needsInput`（接收结果不确定）和 `briefOwed`（`offer` 已建空壳、等待父会话补交简报）。重试只继续同一操作；相同身份换了负载返回 `SESSION_CONFLICT`。停在 `admitting` 的记录在重启后转为 `needsInput`，不重放首条任务。处于 `needsInput` 或崩溃前停在 `admitting` 且尚未收到消息的子会话会在 `SessionSummary.pendingTask` 暴露待发首条任务，直到用户主动发送消息将其转为 `accepted`。`briefOwed` 与 `pendingTask` 完全分离：空壳只暴露 `SessionSummary.briefOwed`，用户在子会话直接发言时 `clearPendingTask` 一并清掉 `briefOwed`。首条任务按字面传给普通队列，关闭模板和斜杠指令扩展，并标记 `turnOrigin: 'agent'`；父会话在子会话接受任务后返回，不等子模型答完。创建子会话时只保存标题、谱系、解析后的模型与 thinking 级别，不写 `pialo:delegation-config`，也不挂角色提示词、工具上限或 `max_turns`。子会话里只注册同家族的 `session_list` / `session_read` / `session_send`，不注册创建、提案、移交类工具，服务端也拒绝再建一个可见子会话。
+
+`initiation` 区分三种来源。`user_asked` 直接建会话。`own_initiative` 只写提案：单回合最多 3 张、队列 20 张 FIFO、7 天 TTL，`dismiss_task` 撤回；用户点卡片或模型用 `proposal_id` 启动时按 CAS 只建一次会话，并向父会话写一条不唤醒的 `<system-reminder>` 备注。`offer` 先只带标题进入两步流：工具注册为 `sequential`，通过 `ToolResponseRegistry` 的 `expect` / `wait` 挂起，返回前必须 `commit` 实际 details；用户选 `New session` 后先建只含标题与谱系的空壳并置 `briefOwed`，模型第二步再按 `proposal_id` 发送 `prompt`（`fresh` 还需至少 80 字符的 `background`）或 `context: "fork"`。用户已排队输入、被新消息 superseded、选择留在本会话或静音时，`offer` 关闭且不建会话。`subsessionNewTaskPrompt` 为 `here` 时跳过卡片，为 `new_session` 时每条用户消息最多自动接受 10 次，超出回落人工卡片。
+
+`fresh` 必须同时给出 `prompt` 与至少 80 字符的 `background`，两者合计不超过 32000 字符；`fork` 只带 `prompt`，继承父对话时跳过父会话的 `session_info`，也不写隐藏的 fork 边界。`name` 在家族内规范化为小写短名并去重。`use_worktree: false` 明确共享检出，`context: "fork"` 不允许再传 `use_worktree`。父会话本身位于 linked worktree 时，`fork` 或未指定 `use_worktree` 的 `fresh` 从父分支当前 HEAD 切新 worktree；否则共享检出并在谱系记 `sharedCheckout`。
+
+`subagent.promote` 把已结算子智能体的 transcript 转成父会话目录下的普通子会话。请求要求两个内置插件同时开启，按父 ID 和请求里的目录确认父会话存在且是顶层会话，源必须已结算，并在异步 I/O 之前同步持有源声明锁。目标 ID 在复制之前就以 `reserved` 写进源记录的 `pialo:subagent-promoted` 条目，暂存阶段逐条复制分支、跳过 `pialo:delegation-config`、`pialo:subagent-*` 与 `pialo:session-lineage`，修复悬空工具调用后原子移入会话目录；副本开放后追加 `done`，若 `attachSession` 失败则清理刚移入的副本文件，避免残留孤儿文件。摘要的 `promotedSessionId` 只在 `done` 之后出现，续跑也仅在 `done` 后拒绝（并发转换期间由内存声明锁互斥）。目标会话已被删除时，请求用新的 ID 重新转换一次。完成后宿主发布 `session.created` 和父会话的 `session.resourcesChanged`。转换和创建子会话都在父会话的树锁下执行（`delegation-wiring.ts` 的 `withOwnerTreeLock`），取得锁之后才检查冻结。同时到达的重复转换请求在锁上排队，后到的拿到同一个目标。
+
+副本带 `pialo:session-lineage` 自定义条目，随 transcript 持久化。`SessionSummary.lineage` 由实时条目或会话文件扫描得到，`session-disk` 的列表扫描与实时摘要使用同一个读取器。
+
+后台完成报告先按执行号落盘，再进入父会话的待投递批次。父会话空闲且插件开启时，批次在 50 ms 窗口内合批，交给宿主的隐藏消息队列；同一父会话实例内按执行号去重，发送失败时报告留在批次里等下一个安全边界。父会话离线、进程重启或打开历史都不会补发。
+
+### 为什么谱系里的 sourceSubagentId 不用会话 ID 白名单校验
+
+`parentSessionId` 要参与会话查找，因此仍按 `SAFE_ID` 校验，非普通 ID 的整条记录作废。`sourceSubagentId` 只是回溯用的工具调用号，模型供应商会写成 `call_…|fc_…` 这种带分隔符的形式。拿同一个白名单卡它，`|` 会让整条谱系解析失败：子会话失去父 ID，在侧边栏显示成顶层会话，委派层级上限也不再生效。所以这个字段只校验非空与长度，和 contracts 的 `sourceSubagentId?: string` 一致。
+
+### 为什么按模型可见上下文确认报告
+
+`subagent_result` 的返回值可能被扩展改写或换成错误，工具执行成功也不代表模型看到了报告。宿主在 `turn_end` 按工具调用号读出模型上下文中的工具结果正文，确认模型真正收到的是那份报告后才取消通知。上下文编辑移走或改写了报告、扩展改写正文、读取失败时都保留通知。
+
+### 为什么续跑只接受保存过的角色配置
+
+角色文件在两次执行之间可能被改坏、删除或换了项目信任。续跑要延续原来的权限和提示，所以只读子会话文件里保存的 `pialo:delegation-config`。缺少这份快照时，宿主返回可读原因，用户可以从头再派发一个任务，而不是在一个权限未知的会话里继续跑。
+
+### 为什么转换的目标 ID 记在源记录里
+
+转换只需要固定一个目标 ID，并在重启后仍认得出上次未完成的目标。预留写进源 transcript 之后，重试读的是同一个文件，不需要再查另一份存储。预留之后进程退出的请求，重试时看到预留：副本已经在会话目录里，就只补完开放和标记，否则用同一个 ID 重写。转换进行期间由源声明锁阻止并发续跑；如果转换失败并清理了副本，源记录仍未到达 `done`，因此既可以重试转换，也可以重新续跑。
+
+### 为什么被删除的目标会话不沿用原 ID
+
+用户删除一个会话后，宿主在进程内留着它的墓碑，同一 ID 再也挂载不上。沿用原 ID 重试的话，副本会被写回磁盘却打不开，进程重启、墓碑丢失后，这个用户删掉的会话又会出现在列表里。所以预留的目标已被删除，或者已完成的目标已不在会话目录里，请求都当作一次新的转换：写一条新的预留，用新的 ID 复制。记录页的“打开会话”同样走这个请求，打开的是宿主返回的会话。代价：删除转换出的会话后记录页仍显示“打开会话”，点击会从原记录重新建出一个会话，其中没有用户后来添加的对话。
+
+### 为什么转换副本先写进会话目录下的暂存子目录
+
+`SessionManager.forkFrom` 逐行写目标文件，两个会话扫描器都只认会话目录里现成的 `.jsonl`。副本、谱系、配置校验和悬空工具调用修复先在 `<会话目录>/.pialo-promote/<目标 ID>/` 完成，全部通过后才用一次 rename 放进会话目录，所以列表里出现的副本一定是完整的。写入失败时不留会话文件，移入后 `attachSession` 失败也会立即删除刚移入的副本；暂存目录在 `finally` 里删除，删除失败也不盖住原来的错误。进程被杀留下的暂存目录对扫描不可见，同一目标重试时先清掉。代价：暂存目录对扫描不可见，依赖两个扫描器都只读会话目录的下一层，扫描规则变了要跟着改。
+
+### 为什么转换要求父会话是顶层会话
+
+子会话只能从顶层会话创建，而子会话派发的隐藏任务同样有记录页。不检查的话，转换会得到一个父会话是子会话的嵌套子会话。父会话按请求里的目录查找，目录对不上的请求同样拒绝。
+
+## 会话删除预览与批次
+
+删除有子会话的会话需要确认。`session.delete` 在目标会话的树锁内校验是否存在子会话并执行删除，遇到有子会话的会话返回 `DELETE_CONFIRMATION_REQUIRED`，独立会话照旧直接删除。确认请求可带 `subsessionPolicy`：默认 `'delete'` 连带删除，`'detach'` 则先按每个直接子会话自身的 `directory` 解绑并中止于任一失败，再只删根会话。界面先调 `session.previewDelete({ roots })`，宿主按跨目录全量摘要（`sessionManager.list({})`）递归算出范围（对请求里的重复根与祖先/后代重叠根先去重归并），含已归档的子会话，返回 `version`、`sessions` 和 `subsessionCount`；worktree 里的子会话因此不会被漏检。`session.confirmDelete({ roots, version })` 先持有所有根会话的树锁，再在锁内重算范围、核对版本、落盘批次并执行，`session.retryDeleteBatch({ batchId })` 续删同一批次，两者返回 `{ batchId, deletedIds, pendingIds }`。`session.cancelDeleteBatch({ batchId })` 关闭一个未完成的批次并解除它的冻结，返回已经删除和留下来的 ID；批次正在执行时返回 `SESSION_BUSY`。普通 fork 没有谱系，不在范围内。
+
+预览版本只保存在宿主内存里，10 分钟过期，绑定发起预览的连接和规范化后的目标集合。确认时宿主重新计算范围。连接不同或范围变了返回 `DELETE_PREVIEW_CHANGED`。同一个版本重复确认返回第一次的结果。确认和续删只接受交互式连接，其它连接返回 `DELETE_CONFIRMATION_REQUIRED`。交互式在 WebSocket 升级时判定并随每个请求传递，规则见 `security/DOCUMENTATION.md`。
+
+批次保存在 `<dataDir>/session-deletions/batches/<batchId>.json`，记录目标、每棵树里孩子在先的顺序和已删除的 ID，授权范围记为交互式连接。执行时按根 ID 的顺序持有树锁（`<sha256>.tree.lock`），每个目标走现有的单会话删除。一个目标失败后，同一棵树里它的祖先留在批次里，其它根照常处理。宿主启动时读回未完成的批次并恢复冻结；读不懂的批次文件改名为 `.invalid`，宿主照常启动。一个会话被任何批次删掉后，其它包含它的批次同步记为已删除。
+
+会话列表读不到某个目录时只返回其它目录的结果。批次在执行前重新读取目标是否存在，所以列表报错时整个批次报错并保持原样，不会把读不到的目标当成已经删除。
+
+未完成批次里的会话处于冻结状态。`Agent` 工具在这些会话里不可用，续跑和转换也被拒绝，直到批次结束。冻结不拦截普通输入。
+
+### 为什么确认和续删只对交互式连接开放
+
+模型工具可以通过脚本调用宿主的 RPC。预览版本由服务端签发并绑定连接，脚本在自己的连接上同样能预览再确认，所以还要看连接的来源。宿主在升级时掌握的鉴权信息只有界面会话、隧道会话和浏览器 Origin，无密码本机上不带 Origin 的连接因此不算交互式。代价：无密码本机模式下脚本可以伪造 Origin。这等同于任何本地进程都能以用户身份调用 RPC 的现有信任模型。
+
+### 为什么列表读不到目录时批次保持原样
+
+会话列表对一个读不到的目录返回空结果，并把原因放进 `errors`。批次靠这份列表判断目标是否还在，把空结果当成“已经删除”会在目录暂时不可达时解冻会话、报告成功，而 transcript 一个都没动。装配层把 `errors` 转成 `DIRECTORY_INVALID`，预览、确认、续删和 `session.delete` 的确认判断都随之失败。代价：一个目录不可达时，其它目录里的删除也要等它恢复。只归档父会话时，界面先调 `session.detachSubsessions({ roots })`：宿主在根会话的树锁内重读全量摘要，只解绑未归档的直接子会话（`reason: 'parent_archived'`），返回 `detachedIds`，然后只归档选中的根会话。
+
+### 为什么转换和创建子会话也持有父会话的树锁
+
+删除批次按目录列表计算范围，看不到还在暂存目录里的子会话副本。一个已经通过入口检查的转换如果和删除批次并发，会在父会话被删之后把副本放进会话目录，留下父会话不存在的子会话。转换和创建子会话因此持有父会话的树锁，删除批次持有同一把锁，两者只能先后进行。代价：与删除批次同时发生的转换要等批次结束，之后因为冻结被拒绝。
+
+### 为什么未完成的批次可以取消
+
+部分失败的批次会一直冻结剩下的会话，`Agent` 工具、续跑和转换在那里都不可用。用户改变主意时只有两条路：把剩下的删完，或者手工删除批次文件再重启。取消把这条路补上，只对交互式连接开放。
+
+### 为什么一个目标失败后不再删除它的祖先
+
+父会话先于子会话删除，会留下一批父会话已不存在的子会话，它们在侧栏里没有入口。留在批次里的目标保持冻结，重试时按原来的 ID 集合继续。代价：一次失败让整棵树保持原样。
+
+### 为什么批次允许重叠
+
+用户可能在一次部分失败之后，对同一个父会话重新发起删除。拒绝第二次确认，界面就必须先找到旧批次的 ID，而错误帧带不了它。宿主允许新批次，并在一个会话被删除时同步其它包含它的批次。代价：多一层同步记账。
+
+## 角色定义
+
+`agent-definitions.ts` 拥有角色文件的发现、解析、诊断、保存和删除。派发时宿主从它读取角色，设置页通过 `agents.list`、`agents.save` 与 `agents.remove` 编辑，两边读的是同一份文件。删除和保存在同一把锁内按角色名定位生效的文件，比对读取时的内容哈希后 `unlink`；符号链接在扫描时就进了诊断，不会被删。
+
+### 为什么只读名单在角色定义里，而不是在派发配置里
+
+只读角色（`Explore`、`Plan`、`reviewer`）既约束派发时的工具上限，也决定设置页的编辑器列出哪些工具。名单放在 `delegation-config.ts` 时，快照里没有这个事实，设置页只能再抄一份。现在名单和四个只读工具在 `agent-definitions.ts` 导出，`snapshotOf` 给每条定义填 `readOnly`，`delegation-config.ts` 从同一处导入；改名单只改一个地方。
+
+### 为什么无效的高优先级定义阻止执行，而不是回退
+
+用户把角色文件放进优先级更高的目录，是要它在那个项目里生效。文件有错时悄悄换用低优先级的同名角色，任务会按用户没有选的指令运行，界面上却没有任何异常。宿主因此返回带文件和原因的错误，并在设置里列出诊断。低优先级的文件无效时，高优先级的有效定义照常生效。
+
+### 为什么读取和保存共用数据目录里的一把锁
+
+重命名分两步：写新文件、删旧文件。两步之间如果有读取，新旧两个名字会同时生效。读写共用 `<PIALO_DATA_DIR>/agent-definitions.lock`，重命名对读取方就是原子的。锁不放进角色目录，读取不会在用户的项目或个人目录里留下文件。
+
+### 为什么版本是内容哈希而不是修改时间
+
+编辑器、dotfile 工具和文件同步会改写、移动或替换角色文件，修改时间在这些工具和文件系统之间不可靠。保存带回读取时的内容哈希，宿主在锁内重新读取并比对，外部编辑一定被识别为冲突，磁盘保留外部版本。
+
+## 委派配置与工具上限
+
+`delegation-config.ts` 把一次 `Agent` 调用解析成固定的配置，`extensions/delegation.ts` 的工具上限与轮次限制扩展在每个隐藏任务里执行这份配置。`subagents-host.ts` 为隐藏任务使用它。子会话不写这份配置；`session-manager.ts` 重开任何带 `pialo:session-lineage` 历史的会话时都不再注入它，因此旧版子会话的只读上限不会复活。
+
+### 为什么工具上限有两道
+
+Pi 区分向模型声明的工具和可被嵌套调用的工具。`codemode` 和 `deferred` 曝光的工具只要注册就能被脚本调用，不一定出现在激活集里，工具搜索和重新加载也会带回新的工具。只在回合开始时收窄激活集挡不住这些入口，所以工具上限还在 `tool_call` 上拒绝每一次超限调用。Pi 的 `executeTool` 经过同一个钩子，Code Mode 脚本和 MCP 工具发起的嵌套调用因此也无法越过上限。
+
+### 为什么隐藏任务把激活集设为上限内的全部工具
+
+Pi 默认只激活 `read`、`bash`、`edit`、`write`。上限若只做移除，一个只读角色去掉三个写工具后只剩 `read`，无法搜索。隐藏任务没有用户选择工具集这一步，它的工具集完全由角色决定，所以它使用精确激活：激活集等于上限内已注册的工具。普通会话保留用户对工具的选择，上限只移除超限工具。
+
+### 为什么继承型角色的上限是父会话激活集的快照
+
+没有声明工具范围的角色继承父会话当时激活的工具。上限在解析时固定成名单，而不是运行时再读取父会话：一次任务的权限不随父会话之后的操作变化。代价是父会话后来才出现的工具不会进入已经创建的子任务。
+
+### 为什么只读角色的白名单不取父会话激活集
+
+`Explore`、`Plan`、`reviewer` 的 `allowed` 固定为内置只读工具 `read`、`grep`、`find`、`ls`，只有角色自己的 `tools` 能收窄它，`tools` 省略或为空列表时白名单完整。这 4 个工具都只能读，父会话激不激活它们不改变风险。Pi 默认只激活 `read`、`bash`、`edit`、`write`，`grep`、`find`、`ls` 已注册但未激活。白名单若再与父会话激活集取交集，默认配置下只剩 `read`，精确激活也就没有工具可激活。续跑时保存的 `allowed` 只保留这份名单里的名字。`parentAllowed` 在角色声明了 `tools` 时取它与父会话激活集的交集，否则取父会话激活集，它只放行带只读标注的其他工具，例如 MCP 的只读工具。
+
+### 为什么配置存成会话条目
+
+配置需要在会话重开后继续生效。它和子智能体记录、工具门控记录一样写进会话文件的自定义条目，随对话一起保存。Pi 在会话有了对话之后才创建文件，子会话创建后立即入队首条任务，配置因此随首条消息落盘。条目存在但读不懂时宿主拒绝打开会话，而不是在没有上限的情况下继续。
+
+### 为什么 max_turns 在 tool_call 上收口
+
+Pi 的 `turn_end` 只能提议继续，不能阻止工具结果自然触发的下一轮；在 `turn_end` 里 abort 会追加一条空的 aborted 助手消息。`turn_start` 记下本次执行已发起的模型请求数，到达 `max_turns` 后所有 `tool_call` 返回 `{ block: true, terminate: true }`，当前工具批次结束后运行就停了。提供方最多收到 `max_turns` 次请求，最后一个助手回答留在 transcript 里作为证据。
+
+### 为什么执行槽按根会话而不是按会话计数
+
+子会话是普通聊天，首轮和后续输入走自己的队列，但同一个父会话下的隐藏任务应当共用一份并发预算。按会话计数会让五个子会话各自再开四个隐藏任务，父会话的额度形同虚设。槽位以根会话为键，取消、启动失败和结算都经过同一次释放。
+
+## 子智能体控制闭环
+
+`Agent` 默认后台执行，`run_in_background: false` 才等待结果。父会话的工具表是 `Agent`、`subagent_result`、`subagent_send`、`subagent_list` 和 `subagent_stop`；子智能体的工具上限移除全部五个以及历史别名 `get_subagent_result`，所以委派只有一层。
+
+### 为什么停止请求带执行号
+
+一个子会话可以被续跑，续跑产生新的 `executionId`。用户看到的卡片属于某一次执行，卡片发出停止时附上它看到的执行号；宿主在同一个同步段内核对，过期的执行号返回 `SESSION_CONFLICT`，新一轮继续运行。省略执行号的旧客户端仍停止当前执行。
+
+### 为什么子智能体只接受确认过的消息
+
+`subagent_send` 把消息交给 Pi 后，只有 Pi 返回 `queued` 才算接纳；扩展处理或丢弃返回 `handled`，工具报告失败，不把未执行的消息说成成功。投递前后核对同一个 `executionId`，执行已经结算或换成新一轮时返回 `SESSION_CONFLICT`。父会话的输入回调只在 `prompt`、`steer`、`followUp` 真正入队或开始时触发，被扩展处理、被丢弃和重放都不会释放前台等待。
+
+模型请求错误以本次执行中 Pi 记录的最后一条助手消息为准，不扫描整段历史里的任意错误条目。Pi 在自动重试和溢出恢复时会把瞬时失败追加为 `stopReason: 'error'`，再用 `context_edit(null)` 从上下文撤回并继续请求；只看最后一条助手消息能避免把已恢复的断连误判为整次失败。`stopReason: 'error'` 的执行结算为 `failed`，错误文本进入报告，不再显示为 `completed`。在线 transcript、持久化报告和工具步骤同样跳过已被 `context_edit(null)` 撤回的条目，防止残缺输出混进报告或界面。
+
+### 为什么 fork 只看当前分支
+
+派发点按当前 leaf 的 `getBranch()` 查找。调用 ID 可能在旧分支上重复出现，全历史搜索会复制一个已经离开的分支。复制时保留 `branch_summary`，否则当前分支的摘要上下文会在子智能体里丢失。
+
+### 为什么子会话每轮都回报备注
+
+子会话每次结算都把最后一条助手文本写入父会话的持久备注队列，而不是只发一次首轮报告。备注只保留前 400 字符，并带 `ending` 与 `turnOrigin`：用户亲自促成的轮次不唤醒父会话，被停止的轮次也不唤醒。备注正文由父会话的 `context` 钩子注入，唤醒消息只发事件指令，因此同一份正文不会出现两次。
+
+`deliveredToContextAt` 与 `wakeConsumed` 分成两个阶段。前者只在父会话回合正常结算后才置位；父回合被中止、出错或只跑了工具循环时，备注留在队列里，下一轮再注入。后者在唤醒消息被接纳时置位，防止同一个触发源反复唤醒。`lost` 备注在子会话销毁或宿主关闭时仍处于未结算回合才会写入；父会话不在线时备注照常落盘，唤醒留给父会话下次空闲时评估。父会话删除则清掉整份备注文件。
+
+### 为什么动态花名册与备注不进系统提示
+
+系统提示是请求前缀的一部分，逐字变化会让 provider 的前缀缓存失效。花名册和备注都通过 `context` 钩子的 `custom` 消息注入：紧跟用户或唤醒消息的尾部时插在它之前，保证“notes are above”的顺序；处于同一回合的工具循环时只在所有 `toolResult` 之后追加最新花名册，绝不插入 `assistant(toolCall)` 与 `toolResult` 之间。子会话系统提示只按建会话时固化的 `sharedCheckout` 二选一，生命周期内不再变化。
+
+### 为什么 fork 会解绑继承的子会话谱系
+
+用户分叉（包括 `/btw`）复制的是一个新会话，它不属于原来的家族。`session-tree.ts` 在附加分支**之前**把 `kind: 'detached'`（`reason: 'user_fork'`）写进新文件，使扩展加载时已看不到继承谱系；扫描器也把谱系清空；`subsessions-host.ts` 另外按会话元数据 `pialo.kind === 'btw'` 跳过备注、花名册与唤醒。两道防线分别覆盖“新会话被扫描器读取”和“旧谱系仍在磁盘上”的情况。
+
+删除父会话或只归档父会话时，宿主走同一条解绑路径：`createSubsessionDetacher` 对在线会话直接向 `SessionManager` 追加 `kind: 'detached'`（`reason: 'parent_deleted'` 或 `'parent_archived'`），对冷盘会话先用 `discoverSessions()` 找到文件再 `SessionManager.open()` 追加；`readSessionLineage` 与 `session-scan.ts` 遇到任何 `detached` 条目都返回空谱系，`hasAnySessionLineageHistory` 仍为真，所以角色上限不会复活。解绑后从原父会话的备注队列剔除该子会话的备注，并失效父会话与子会话的花名册缓存；删父时向未归档的子会话写一条不唤醒的 `<system-reminder>`（在线会话走宿主备注，冷盘会话直接向会话文件追加 `custom_message`），并广播 `session.lineageChanged`（`lineage: null`），各窗口据此清掉 `parentID` 与 `kind`，无需刷新。删除与归档的重试是幂等的：已是 `detached` 的会话再解绑一次直接返回。
+
+### 为什么唤醒要等整个家族空闲
+
+花名册只在家族里不止一个会话或确有备注待读时注入，单独的顶层会话请求保持原样。父会话的自动回合只应在它能一次性看懂全部结果时发生。只要同家族还有一个子会话在 `working`，宿主就等它结算后再评估，避免同一批结果拆成多次唤醒。`needs the user` 的交互在满 10 秒后才算触发源，并按 `interactionId` 去重；父会话在用户中止或出错后不再自动唤醒，连续 5 次自动唤醒后也停下来，直到用户亲自发消息重置。
+
+### 为什么同家族通信只认花名册
+
+`session_list` / `session_read` / `session_send` 的目标先从跨目录花名册解析，因此 worktree 里的子会话、短名、`sessionId` 与 `"parent"` 都能命中，而无关会话、已解绑会话和 `/btw` 解析失败；归档会话可读但拒绝发信。`session_read` 直接经 `getMessages` 读冷盘；`session_send` 先把冷盘目标 `ensureAttached` 再排队，发送成功后才消耗子→父的本轮配额。父→子显式标记 `turnOrigin: 'agent'`，避免子会话把追问当成用户轮次；子会话发出的消息都带非指令边框（对父会话说明它被阻塞并提问，对兄弟会话说明这是数据），`needs the user` 的会话拒绝发信。
+
+### 为什么子会话可以有工作树
+
+`kind: 'subsession'` 的 `useWorktree: true`（或父会话位于 linked worktree 时未显式关闭）在操作文件锁内准备一份检出，把执行目录、父目录、分支和 `sharedCheckout` 记进操作记录。重试读取同一份记录，不重复创建。保留的隐藏子智能体工作树在续跑前重新核对路径和分支归属；路径被外部删除或切换到其他分支时拒绝启动。原始基线用于结算时识别提交，子智能体自己提交的工作可以继续续跑。
+
+### 为什么报告由宿主封装
+
+多模型环境里要求子智能体调用专用提交工具，会在小模型漏调时交付空白。宿主取本次执行最后一条非空助手文本，统一缩进两空格，把标签、描述和错误压成单行，并对正文做 UTF-8 安全截断。没有助手文本时，执行记录里的状态、错误和最近八个工具步骤组成部分进展报告。
+
+### 为什么前台等待可以被用户输入打断
+
+默认后台已经覆盖大多数场景；显式前台调用只表示模型需要结果才能继续。用户在父会话发送新消息时，前台等待释放为一条 `backgrounded` 回执，执行继续在后台跑完并只发一次 `<task-notification>`。宿主在输入接纳时记录信号，因此模型仍在输出工具调用、角色解析或工作树创建期间到达的输入都能释放等待。排队的输入全部进入模型上下文后清除信号，下一次派发按自己的前台设置运行。
+
+### 为什么 fork 复制父分支而不是从空上下文开始
+
+调研型子任务重复读同一段父对话会浪费 token 和前缀缓存。`session-fork-snapshot.ts` 以触发派发的 assistant 条目为切点复制路径，跳过父会话的 `usage` 和内部派发条目，为同一消息中的每个悬空工具调用写一条固定占位结果。隐藏子智能体再用 `pialo:subagent-fork` 边界隔开子执行，详情、目标窗口和搜索只读边界之后的内容；可见子会话不写边界、跳过父 `session_info`，用户点开即可浏览继承上下文并保留自己的标题。
+
+### 为什么工作树由宿主的执行记录决定保留
+
+自动清理只处理本次执行拥有、写入者已结算的临时工作树。宿主先看 Git 状态和基线提交，再让 `git worktree remove` 不带 force 执行；探测之后新增的文件会让删除失败，结果按 `kept` 记录，目录和分支都保留。进程在结算前退出时，重启把 `active` 读成 `kept`，不再尝试清理，因为宿主无法证明没有写入者。
+
+### Why linked worktrees share the primary worktree trust key
+
+Storing `pi-trust.json` and `mcp-grants.json` entries by exact checkout path forced users to re-grant `.pi` trust and re-apply project MCP switches on every new worktree, while the settings navigation already mapped worktrees back to the primary repository path. `resolveProjectStorageDirectory` resolves linked worktrees back to the primary worktree root instead of spawning `git rev-parse` on every status read or trusting an unverified `.git` file. It accepts a regular `.git` file only when `<gitDir>/commondir` points to a `.git` directory whose `worktrees/` prefix contains `<gitDir>`, and `<gitDir>/gitdir` points back to that checkout's `.git` file. Submodules (no `commondir`), bare repos, symlinks, and forged `.git` files pointing into another trusted repo therefore stay isolated under their own path.

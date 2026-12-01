@@ -1,0 +1,209 @@
+{
+  "name": "@pialo/electron",
+  "version": "0.2.2",
+  "private": true,
+  "description": "Electron desktop runtime for Pialo",
+  "author": "Pialo",
+  "type": "module",
+  "main": "./dist-bundle/entry.mjs",
+  "dependencies": {
+    "@pialo/web": "workspace:*",
+    "electron-context-menu": "^4.1.2",
+    "electron-log": "^5.4.3",
+    "electron-updater": "^6.8.3",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^4.2.0",
+    "electron": "^45.0.0",
+    "electron-builder": "^26.0.0",
+    "node-abi": "^4.40.0"
+  },
+  "trustedDependencies": [
+    "electron"
+  ],
+  "desktopPrerequisites": [
+    "Electron runtime dependencies installed via bun install",
+    "macOS: Xcode + build tools for notarized packaging",
+    "Windows: NSIS installed for installer creation",
+    "Linux: native x64 or arm64 host (no cross-arch packaging); FUSE/libfuse2 to run AppImages, or APPIMAGE_EXTRACT_AND_RUN=1"
+  ],
+  "scripts": {
+    "dev": "node --import ../web/scripts/register-server-sources.mjs --conditions=pialo-source ./scripts/electron-dev.mjs",
+    "build:web-assets": "node ./scripts/build-web-assets.mjs",
+    "build": "bun -e \"process.exit(0)\"",
+    "ensure:electron": "node ./scripts/ensure-electron.mjs",
+    "prepare:ripgrep": "node ./scripts/prepare-ripgrep.mjs",
+    "verify:linux-appimage": "node ./scripts/verify-linux-appimage.mjs",
+    "bundle:main": "bun ./scripts/bundle-main.mjs",
+    "generate:macos-icon": "node ./scripts/generate-macos-icon-assets.cjs",
+    "rebuild:native": "node ./scripts/rebuild-native.mjs",
+    "test": "node ../../scripts/run-isolated-tests.mjs .",
+    "test:architecture": "node --test ./startup-url-selection.test.mjs ./menu-locales.test.mjs ./scripts/target-architecture.test.mjs ./scripts/windows-executable.test.mjs ./scripts/verify-linux-appimage.test.mjs ./scripts/verify-update-manifest.test.mjs ./scripts/ensure-electron.test.mjs",
+    "test:updater": "node --test ./updater-capability.test.mjs ./updater-channel.test.mjs ./updater-check.test.mjs ./updater-feed.test.mjs ./scripts/finalize-latest-yml.test.mjs ./scripts/updater-e2e-fixture.test.mjs",
+    "test:linux-desktop": "node --test ./linux-autostart.test.mjs ./linux-desktop-entry.test.mjs && node ./scripts/smoke-linux-app-discovery.mjs && node ./scripts/smoke-path-open-utils.mjs",
+    "updater:e2e:fixture": "node ./scripts/updater-e2e-fixture.mjs",
+    "verify:update-manifest": "node ./scripts/verify-update-manifest.mjs",
+    "package": "bun run build:web-assets && bun run prepare:ripgrep && bun run bundle:main && bun run rebuild:native && node ./scripts/package.mjs",
+    "finalize:latest-yml": "node ./scripts/finalize-latest-yml.mjs",
+    "type-check": "node --check ./entry.mjs && node --check ./early-startup.mjs && node --check ./main.mjs && node --check ./preload.mjs",
+    "lint": "node -e \"process.exit(0)\""
+  },
+  "build": {
+    "appId": "dev.pialo.desktop",
+    "productName": "Pialo",
+    "protocols": [
+      {
+        "name": "Pialo",
+        "schemes": [
+          "pialo"
+        ]
+      }
+    ],
+    "asarUnpack": [
+      "node_modules/7zip-bin/win/**/*",
+      "node_modules/@pialo/web/build/server/lib/git/credential-helper.js",
+      "node_modules/@pialo/web/build/server/lib/git/credential-helper-runtime.js",
+      "node_modules/@pialo/web/build/server/lib/git/ssh-wrapper.js",
+      "node_modules/@pialo/web/build/server/lib/git/ssh-wrapper-runtime.js"
+    ],
+    "files": [
+      "dist-bundle/entry.mjs",
+      "dist-bundle/main.mjs",
+      "dist-bundle/early-startup.mjs",
+      "preload.mjs",
+      "!**/node_modules/**/*.{ts,mts,cts,tsx}",
+      "!**/node_modules/!(@pialo)/**/*.map",
+      "!**/node_modules/@pialo/!(web)/**/*.map",
+      "!**/node_modules/**/!(LICENSE*|LICENCE*|license*|licence*|License*).md",
+      "!**/node_modules/bun-pty{,/**}",
+      "!**/node_modules/luxon/{src,build/amd,build/global,build/cjs-browser}{,/**}",
+      "!node_modules/@pialo/web/{dist,src,public,scripts,test,server,bin}{,/**}",
+      "!node_modules/@pialo/web/*.{html,tgz}",
+      "!node_modules/@pialo/web/{tsconfig*.json,tsconfig.tsbuildinfo}",
+      "!**/node_modules/7zip-bin/{linux,mac}{,/**}",
+      "!**/node_modules/7zip-bin/!(${os})/**/*",
+      "!**/node_modules/7zip-bin/win/!(${arch}){,/**}",
+      "!node_modules/node-pty/prebuilds/!(${platform}-${arch}){,/**}",
+      "!**/node_modules/@vscode/ripgrep-*{,/**}"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/web-dist",
+        "to": "web-dist"
+      },
+      {
+        "from": "resources/icons/icon.ico",
+        "to": "icons/icon.ico"
+      },
+      {
+        "from": "resources/icons/icon.png",
+        "to": "icons/icon.png"
+      },
+      {
+        "from": "resources/icons/tray",
+        "to": "icons/tray"
+      },
+      {
+        "from": "resources/ripgrep",
+        "to": "ripgrep"
+      }
+    ],
+    "afterPack": "scripts/after-pack.cjs",
+    "directories": {
+      "buildResources": "resources/icons",
+      "output": "dist"
+    },
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "npmRebuild": false,
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "resources/icons/icon.icns",
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "CFBundleIconName": "AppIcon",
+        "NSLocalNetworkUsageDescription": "Pialo needs access to devices and services on your local network.",
+        "NSAppleEventsUsageDescription": "Lets commands that you or an agent run in Pialo control other apps."
+      },
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "resources/entitlements.mac.plist",
+      "entitlementsInherit": "resources/entitlements.mac.plist",
+      "notarize": true,
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "win": {
+      "icon": "resources/icons/icon.ico",
+      "target": [
+        "nsis"
+      ],
+      "verifyUpdateCodeSignature": false,
+      "artifactName": "${productName}-${version}-win-${arch}.${ext}"
+    },
+    "linux": {
+      "maintainer": "Pialo Contributors <86522349+seam95@users.noreply.github.com>",
+      "target": [
+        "AppImage",
+        "deb",
+        "rpm"
+      ],
+      "category": "Development",
+      "vendor": "Pialo",
+      "synopsis": "Desktop runtime for Pialo",
+      "icon": "resources/icons/app-icon.png",
+      "executableName": "pialo",
+      "artifactName": "${productName}-${version}-linux-${arch}.${ext}",
+      "desktop": {
+        "entry": {
+          "Name": "Pialo",
+          "Comment": "Desktop runtime for Pialo",
+          "Icon": "pialo",
+          "StartupWMClass": "pialo"
+        }
+      }
+    },
+    "deb": {
+      "afterInstall": "resources/linux/after-install.tpl",
+      "afterRemove": "resources/linux/after-remove.tpl"
+    },
+    "rpm": {
+      "afterInstall": "resources/linux/after-install.tpl",
+      "afterRemove": "resources/linux/after-remove.tpl"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "include": "resources/installer.nsh",
+      "installerIcon": "resources/icons/icon.ico",
+      "uninstallerIcon": "resources/icons/icon.ico",
+      "installerHeaderIcon": "resources/icons/icon.ico"
+    },
+    "dmg": {
+      "sign": true,
+      "title": "${productName} ${version}",
+      "backgroundColor": "#FFFCF0",
+      "iconSize": 100,
+      "iconTextSize": 13,
+      "window": {
+        "width": 540,
+        "height": 340
+      },
+      "contents": [
+        {
+          "x": 180,
+          "y": 140,
+          "type": "file"
+        },
+        {
+          "x": 360,
+          "y": 140,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
+  }
+}

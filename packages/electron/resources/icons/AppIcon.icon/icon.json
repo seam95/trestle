@@ -1,0 +1,18 @@
+{
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "icon.png",
+          "name": "icon"
+        }
+      ]
+    }
+  ]
+}

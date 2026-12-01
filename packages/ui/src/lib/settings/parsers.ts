@@ -1,0 +1,348 @@
+import { z, type ZodType } from 'zod';
+
+import type { ProjectEntry } from '@/lib/api/types';
+import { isCustomProviderIcon, type CustomProviderIcon } from '@/lib/customProviderIcons';
+import { customProviderLogoSchema, type CustomProviderLogo } from '@/lib/customProviderLogos';
+import { createProjectIdFromPath } from '@/lib/projectId';
+import { normalizePath } from '@/lib/pathNormalization';
+
+export type SettingsParser<T> = (value: unknown, raw: SettingsRawDocument) => T | undefined;
+
+export type SettingsRawDocument = Readonly<Record<string, unknown>>;
+
+export type ModelRef = { providerID: string; modelID: string };
+
+export type ManagedRemoteTunnelPreset = { id: string; name: string; hostname: string };
+
+export type SkillCatalogConfig = {
+  id: string;
+  label: string;
+  source: string;
+  subpath?: string;
+  gitIdentityId?: string;
+};
+
+export const fromSchema = <T>(schema: ZodType<T>): SettingsParser<T> => (value) => {
+  const result = schema.safeParse(value);
+  return result.success ? result.data : undefined;
+};
+
+const finiteNumber = z.number().refine(Number.isFinite);
+const trimmed = z.string().transform((value) => value.trim());
+const nonEmptyTrimmed = trimmed.pipe(z.string().min(1));
+const looseObject = z.record(z.string(), z.unknown());
+
+export const parseBoolean = fromSchema(z.boolean());
+
+export const parseNonEmptyString = fromSchema(z.string().min(1));
+
+export const parseTrimmedString = fromSchema(trimmed);
+
+export const parseNonEmptyTrimmedString = fromSchema(nonEmptyTrimmed);
+
+export const parseTextUpTo = (maxLength: number): SettingsParser<string> => fromSchema(z.string().max(maxLength));
+
+export const parseTrimmedStringUpTo = (maxLength: number): SettingsParser<string> => fromSchema(
+  trimmed.transform((value) => value.slice(0, maxLength)),
+);
+
+export const parseOneOf = <const T extends readonly [string, ...string[]]>(options: T): SettingsParser<T[number]> => fromSchema(
+  trimmed.pipe(z.enum(options)),
+);
+
+export const parseFiniteNumber = fromSchema(finiteNumber);
+
+export const parseIntegerInRange = (min: number, max: number): SettingsParser<number> => fromSchema(
+  finiteNumber.transform((value) => Math.max(min, Math.min(max, Math.round(value)))),
+);
+
+export const parseIntegerAtLeast = (min: number): SettingsParser<number> => fromSchema(
+  finiteNumber.transform((value) => Math.max(min, Math.round(value))),
+);
+
+export const parseNullableFiniteNumber = fromSchema(z.union([z.null(), finiteNumber]));
+
+export const parseNullableTrimmedPath = fromSchema(
+  z.union([z.null(), trimmed.transform((value) => (value.length > 0 ? value : null))]),
+);
+
+export const parseNullableTrimmedString = fromSchema(z.union([z.null(), trimmed]));
+
+const stringEntries = z.array(z.unknown()).transform((entries) => entries.filter((entry) => z.string().min(1).safeParse(entry).success));
+
+export const parseStringSet = fromSchema(stringEntries.transform((entries) => Array.from(new Set(entries.map(String)))));
+
+export const parseStringList = fromSchema(stringEntries.transform((entries) => entries.map(String)));
+
+export const parseCustomProviderIcons: SettingsParser<Record<string, CustomProviderIcon>> = (value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result: Record<string, CustomProviderIcon> = {};
+  for (const [providerID, icon] of Object.entries(value)) {
+    const normalizedProviderID = providerID.trim();
+    if (normalizedProviderID && isCustomProviderIcon(icon)) result[normalizedProviderID] = icon;
+  }
+  return result;
+};
+
+export const parseCustomProviderLogos = fromSchema(looseObject.transform((record) => {
+  const result: Record<string, CustomProviderLogo> = {};
+  for (const [providerID, logo] of Object.entries(record)) {
+    const normalizedProviderID = providerID.trim();
+    const parsed = customProviderLogoSchema.safeParse(logo);
+    if (normalizedProviderID && parsed.success) result[normalizedProviderID] = parsed.data;
+  }
+  return result;
+}));
+
+const modelRefSchema = z.object({
+  providerID: nonEmptyTrimmed,
+  modelID: nonEmptyTrimmed,
+});
+
+export const parseModelRefs = (limit: number): SettingsParser<ModelRef[]> => fromSchema(
+  z.array(z.unknown()).transform((entries) => {
+    const result: ModelRef[] = [];
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      const parsed = modelRefSchema.safeParse(entry);
+      if (!parsed.success) continue;
+      const key = `${parsed.data.providerID}/${parsed.data.modelID}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(parsed.data);
+      if (result.length >= limit) break;
+    }
+    return result;
+  }),
+);
+
+export const parseRecentEfforts = fromSchema(
+  looseObject.transform((record) => {
+    const result: Record<string, string[]> = {};
+    for (const [key, variants] of Object.entries(record)) {
+      if (!key) continue;
+      const parsed = stringEntries.safeParse(variants);
+      if (!parsed.success) continue;
+      const unique = Array.from(new Set(parsed.data.map(String)));
+      if (unique.length > 0) result[key] = unique.slice(0, 5);
+    }
+    return result;
+  }).refine((record) => Object.keys(record).length > 0),
+);
+
+export const parseLastUsedEfforts = fromSchema(
+  looseObject.transform((record) => {
+    const result: Record<string, string | null> = {};
+    for (const [key, effort] of Object.entries(record)) {
+      const normalizedKey = key.trim();
+      if (!normalizedKey) continue;
+      if (effort === null) {
+        result[normalizedKey] = null;
+        continue;
+      }
+      const parsed = nonEmptyTrimmed.safeParse(effort);
+      if (parsed.success) result[normalizedKey] = parsed.data;
+    }
+    return result;
+  }).refine((record) => Object.keys(record).length > 0),
+);
+
+export const parseShortcutOverrides = fromSchema(
+  looseObject.transform((record) => {
+    const result: Record<string, string> = {};
+    for (const [key, combo] of Object.entries(record)) {
+      const normalizedKey = key.trim();
+      const normalizedCombo = nonEmptyTrimmed.safeParse(combo);
+      if (!normalizedKey || !normalizedCombo.success) continue;
+      result[normalizedKey] = normalizedCombo.data;
+    }
+    return result;
+  }),
+);
+
+const managedRemoteTunnelPresetSchema = z.object({
+  id: nonEmptyTrimmed,
+  name: nonEmptyTrimmed,
+  hostname: nonEmptyTrimmed.transform((value) => value.toLowerCase()),
+});
+
+export const parseManagedRemoteTunnelPresets = fromSchema(
+  z.array(z.unknown()).transform((entries) => {
+    const result: ManagedRemoteTunnelPreset[] = [];
+    const seenIds = new Set<string>();
+    const seenHostnames = new Set<string>();
+    for (const entry of entries) {
+      const parsed = managedRemoteTunnelPresetSchema.safeParse(entry);
+      if (!parsed.success) continue;
+      if (seenIds.has(parsed.data.id) || seenHostnames.has(parsed.data.hostname)) continue;
+      seenIds.add(parsed.data.id);
+      seenHostnames.add(parsed.data.hostname);
+      result.push(parsed.data);
+    }
+    return result;
+  }),
+);
+
+export const parseManagedRemoteTunnelPresetTokens = fromSchema(
+  looseObject.transform((record) => {
+    const result: Record<string, string> = {};
+    for (const [key, token] of Object.entries(record)) {
+      const id = key.trim();
+      const parsedToken = nonEmptyTrimmed.safeParse(token);
+      if (!id || !parsedToken.success) continue;
+      result[id] = parsedToken.data;
+    }
+    return result;
+  }).refine((record) => Object.keys(record).length > 0),
+);
+
+const skillCatalogSchema = z.object({
+  id: nonEmptyTrimmed,
+  label: nonEmptyTrimmed,
+  source: nonEmptyTrimmed,
+  subpath: trimmed.optional().catch(undefined),
+  gitIdentityId: trimmed.optional().catch(undefined),
+});
+
+export const parseSkillCatalogs = fromSchema(
+  z.array(z.unknown()).transform((entries) => {
+    const result: SkillCatalogConfig[] = [];
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      const parsed = skillCatalogSchema.safeParse(entry);
+      if (!parsed.success || seen.has(parsed.data.id)) continue;
+      seen.add(parsed.data.id);
+      const catalog: SkillCatalogConfig = { id: parsed.data.id, label: parsed.data.label, source: parsed.data.source };
+      if (parsed.data.subpath) catalog.subpath = parsed.data.subpath;
+      if (parsed.data.gitIdentityId) catalog.gitIdentityId = parsed.data.gitIdentityId;
+      result.push(catalog);
+    }
+    return result;
+  }),
+);
+
+const HEX_COLOR_PATTERN = /^#(?:[\da-fA-F]{3}|[\da-fA-F]{6})$/;
+
+const nonNegativeFinite = finiteNumber.nonnegative();
+
+const projectEntrySchema = z.object({
+  path: nonEmptyTrimmed,
+  label: nonEmptyTrimmed.optional().catch(undefined),
+  labelSource: z.enum(['auto', 'manual']).optional().catch(undefined),
+  icon: nonEmptyTrimmed.optional().catch(undefined),
+  iconImage: z.union([
+    z.null(),
+    z.object({
+      mime: nonEmptyTrimmed,
+      updatedAt: nonNegativeFinite.transform(Math.round).pipe(z.number().positive()),
+      source: z.enum(['custom', 'auto']),
+    }),
+  ]).optional().catch(undefined),
+  color: nonEmptyTrimmed.optional().catch(undefined),
+  iconBackground: z.union([
+    z.null(),
+    trimmed.pipe(z.string().regex(HEX_COLOR_PATTERN)).transform((value) => value.toLowerCase()),
+  ]).optional().catch(undefined),
+  addedAt: nonNegativeFinite.optional().catch(undefined),
+  lastOpenedAt: nonNegativeFinite.optional().catch(undefined),
+  sidebarCollapsed: z.boolean().optional().catch(undefined),
+  // external: #3552 Per-project model defaults must stay in this schema; omitting them stripped them from every settings response, so the store replaced the project list and reset the rename form mid-typing.
+  defaultModel: nonEmptyTrimmed.optional().catch(undefined),
+  defaultVariant: nonEmptyTrimmed.optional().catch(undefined),
+});
+
+export const parseProjects = fromSchema(
+  z.array(z.unknown()).transform((entries) => {
+    const result: ProjectEntry[] = [];
+    const seenIds = new Set<string>();
+    const seenPaths = new Set<string>();
+    for (const entry of entries) {
+      const parsed = projectEntrySchema.safeParse(entry);
+      if (!parsed.success) continue;
+      const normalizedPath = normalizePath(parsed.data.path);
+      if (!normalizedPath) continue;
+      const id = createProjectIdFromPath(normalizedPath);
+      if (!id || seenIds.has(id) || seenPaths.has(normalizedPath)) continue;
+      seenIds.add(id);
+      seenPaths.add(normalizedPath);
+
+      const project: ProjectEntry = { id, path: normalizedPath };
+      if (parsed.data.label) project.label = parsed.data.label;
+      if (parsed.data.label && parsed.data.labelSource) project.labelSource = parsed.data.labelSource;
+      if (parsed.data.icon) project.icon = parsed.data.icon;
+      if (parsed.data.iconImage !== undefined) project.iconImage = parsed.data.iconImage;
+      if (parsed.data.color) project.color = parsed.data.color;
+      if (parsed.data.iconBackground !== undefined) project.iconBackground = parsed.data.iconBackground;
+      if (parsed.data.addedAt !== undefined) project.addedAt = parsed.data.addedAt;
+      if (parsed.data.lastOpenedAt !== undefined) project.lastOpenedAt = parsed.data.lastOpenedAt;
+      if (parsed.data.defaultModel) project.defaultModel = parsed.data.defaultModel;
+      if (parsed.data.defaultVariant) project.defaultVariant = parsed.data.defaultVariant;
+      if (parsed.data.sidebarCollapsed !== undefined) project.sidebarCollapsed = parsed.data.sidebarCollapsed;
+      result.push(project);
+    }
+    return result;
+  }).refine((projects) => projects.length > 0),
+);
+
+const followUpBehaviorSchema = z.enum(['steer', 'queue']);
+
+export const parseFollowUpBehavior: SettingsParser<'steer' | 'queue'> = (value, raw) => {
+  const direct = followUpBehaviorSchema.safeParse(value);
+  if (direct.success) return direct.data;
+  if (value === 'immediate') return 'steer';
+  const legacy = z.boolean().safeParse(raw.queueModeEnabled);
+  if (!legacy.success) return undefined;
+  return legacy.data ? 'queue' : 'steer';
+};
+
+const chatWidthSchema = z.enum(['default', 'wider', 'full']);
+
+export const parseChatWidth: SettingsParser<'default' | 'wider' | 'full'> = (value, raw) => {
+  const direct = chatWidthSchema.safeParse(value);
+  if (direct.success) return direct.data;
+  const legacy = z.boolean().safeParse(raw.wideChatLayoutEnabled);
+  if (!legacy.success) return undefined;
+  return legacy.data ? 'full' : 'default';
+};
+
+const activityRenderModeSchema = trimmed.pipe(z.enum(['compact', 'standard', 'detailed', 'verbose', 'collapsed', 'summary']));
+
+export const parseActivityRenderMode: SettingsParser<'compact' | 'standard' | 'detailed'> = (value, raw) => {
+  const parsed = activityRenderModeSchema.safeParse(value);
+  const mode = parsed.success ? parsed.data : undefined;
+  if (mode === 'collapsed' || mode === 'summary' || mode === 'verbose') return 'detailed';
+  if (mode === 'compact' || mode === 'standard' || mode === 'detailed') return mode;
+  return mode === undefined && raw.chatRenderMode === 'sorted' ? 'detailed' : undefined;
+};
+
+export const parseSttProvider = fromSchema(
+  trimmed.pipe(z.enum(['local', 'openai-compatible', 'server', 'browser', 'wasm'])).transform((provider): 'local' | 'openai-compatible' => {
+    if (provider === 'server') return 'openai-compatible';
+    if (provider === 'browser' || provider === 'wasm') return 'local';
+    return provider;
+  }),
+);
+
+export const parsePwaAppName = fromSchema(
+  trimmed.transform((value) => value.replace(/\s+/g, ' ').slice(0, 64)),
+);
+
+export const parseTerminalShells = <T extends string>(isShell: (value: string) => value is T): SettingsParser<T[]> => fromSchema(
+  z.array(z.unknown()).transform((entries) => {
+    const shells: T[] = [];
+    for (const entry of entries) {
+      const parsed = trimmed.transform((value) => value.toLowerCase()).safeParse(entry);
+      if (parsed.success && isShell(parsed.data) && !shells.includes(parsed.data)) shells.push(parsed.data);
+    }
+    return shells;
+  }),
+);
+
+export const parseGuarded = <T>(isValid: (value: unknown) => value is T): SettingsParser<T> => fromSchema(
+  z.custom<T>(isValid),
+);
+
+export const mapParser = <A, B>(parser: SettingsParser<A>, map: (value: A) => B | undefined): SettingsParser<B> => (value, raw) => {
+  const parsed = parser(value, raw);
+  return parsed === undefined ? undefined : map(parsed);
+};

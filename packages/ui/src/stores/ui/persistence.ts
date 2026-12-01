@@ -1,0 +1,317 @@
+import { createDeferredSafeJSONStorage } from '../utils/safeStorage';
+import { zonePlacementSchema } from '@/lib/workspace/zones';
+import { sanitizeWorkStatusSectionOrder } from '@/components/chat/work-status/sections';
+import type { PersistOptions } from 'zustand/middleware';
+import {
+  normalizeLargeTextPasteBehavior,
+  normalizeFileEditorKeymap,
+  DEFAULT_CONTEXT_EDITOR_TREE_WIDTH,
+} from './preferences';
+import { withoutForeignComparisons, sanitizeContextPanelByDirectory } from './contextPanelState';
+import { migrateContextPanelByDirectoryV35 } from './contextPanelMigration';
+import type { LegacyZoneSizes, UIStore } from './types';
+
+export const uiStorePersistOptions = {
+  name: 'pialo.ui-store',
+  storage: createDeferredSafeJSONStorage(),
+  version: 35,
+  migrate: (persistedState, version) => {
+    if (!persistedState || typeof persistedState !== 'object') {
+      return persistedState;
+    }
+    const state = persistedState as Record<string, unknown>;
+
+    if (version < 27 && Array.isArray(state.workStatusSectionOrder)) {
+      state.workStatusSectionOrder = sanitizeWorkStatusSectionOrder(state.workStatusSectionOrder, false);
+    }
+
+    if (version < 29 && state.contextEditorTreeWidth === 240) {
+      state.contextEditorTreeWidth = DEFAULT_CONTEXT_EDITOR_TREE_WIDTH;
+    }
+
+    if (version < 30) {
+      state.chatWidth = state.wideChatLayoutEnabled === true ? 'full' : 'default';
+      delete state.wideChatLayoutEnabled;
+    }
+
+    if (version < 31) {
+      if (state.activityRenderMode === 'collapsed') state.activityRenderMode = 'detailed';
+      if (state.activityRenderMode === 'summary') state.activityRenderMode = 'verbose';
+    }
+
+    if (version < 32) {
+      delete state.activityFoldedReplies;
+    }
+
+    if (version < 34) {
+      if (state.activityRenderMode === 'verbose') state.activityRenderMode = 'detailed';
+      delete state.activityCollapseTiming;
+    }
+
+    if (version < 21 && state.workStatusHiddenSectionsExplicit !== true) {
+      state.workStatusHiddenSections = Array.isArray(state.workStatusHiddenSections)
+        ? state.workStatusHiddenSections.filter((id) => id !== 'telemetry')
+        : [];
+      state.workStatusHiddenSectionsExplicit = false;
+    }
+
+    if (version < 16) {
+      delete state.activeMainTab;
+      delete state.activeSurface;
+    }
+
+    if (version < 17) {
+      delete state.expandedEditorToolbar;
+    }
+
+    if (version < 18) {
+      delete state.shortcutOverrides;
+    }
+
+    if (version < 13) {
+      if (typeof state.autoSaveEnabled !== 'boolean') {
+        let legacyEnabled = true;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const legacy = localStorage.getItem('pialo:files:auto-save-enabled');
+            if (legacy !== null) {
+              legacyEnabled = legacy !== 'false';
+              localStorage.removeItem('pialo:files:auto-save-enabled');
+            }
+          }
+        } catch {
+          legacyEnabled = true;
+        }
+        state.autoSaveEnabled = legacyEnabled;
+      }
+    }
+
+    if (version < 10) {
+      delete state.diffViewMode;
+    }
+
+    if (version < 9) {
+      if (!state.workStatusExpandedSections || typeof state.workStatusExpandedSections !== 'object') {
+        state.workStatusExpandedSections = {};
+      }
+      if (typeof state.workStatusScrollTop !== 'number' || !Number.isFinite(state.workStatusScrollTop)) {
+        state.workStatusScrollTop = 0;
+      }
+      if (typeof state.workStatusPanelEnabled !== 'boolean') {
+        state.workStatusPanelEnabled = true;
+      }
+      if (!Array.isArray(state.workStatusHiddenSections)) {
+        state.workStatusHiddenSections = [];
+      }
+    }
+
+    if (version < 3) {
+      const OLD_DEFAULTS = new Set([90, 120, 180, 220]);
+      const hist = state.memoryLimitHistorical as number | undefined;
+      const active = state.memoryLimitActiveSession as number | undefined;
+
+      if (typeof hist === 'number' && !OLD_DEFAULTS.has(hist)) {
+        state.messageLimit = hist;
+      } else if (typeof active === 'number' && !OLD_DEFAULTS.has(active)) {
+        state.messageLimit = active;
+      }
+
+      delete state.memoryLimitHistorical;
+      delete state.memoryLimitViewport;
+      delete state.memoryLimitActiveSession;
+    }
+
+    delete state.isRightSidebarOpen;
+    delete state.rightSidebarWidth;
+    delete state.rightSidebarTab;
+
+    const legacySizes: LegacyZoneSizes[] = [];
+    state.contextPanelByDirectory = sanitizeContextPanelByDirectory(state.contextPanelByDirectory, legacySizes);
+    if (version < 26) {
+      const latest = legacySizes
+        .filter((entry) => Object.keys(entry.sizes).length > 0)
+        .sort((a, b) => b.touchedAt - a.touchedAt)[0];
+      state.contextZoneSizes = latest?.sizes ?? {};
+    }
+
+    if (version < 5) {
+      if (!state.shortcutOverrides || typeof state.shortcutOverrides !== 'object') {
+        state.shortcutOverrides = {};
+      } else {
+        const overrides = state.shortcutOverrides as Record<string, unknown>;
+        const cleaned: Record<string, string> = {};
+        for (const [key, value] of Object.entries(overrides)) {
+          if (typeof key === 'string' && typeof value === 'string') {
+            cleaned[key] = value;
+          }
+        }
+        state.shortcutOverrides = cleaned;
+      }
+    }
+
+    if (version < 6) {
+      state.contextPanelByDirectory = sanitizeContextPanelByDirectory(state.contextPanelByDirectory);
+    }
+
+    if (version < 7) {
+      state.contextPanelByDirectory = sanitizeContextPanelByDirectory(state.contextPanelByDirectory);
+    }
+
+    if (version < 8) {
+      if (state.gitChangesViewMode !== 'flat' && state.gitChangesViewMode !== 'tree') {
+        state.gitChangesViewMode = 'flat';
+      }
+    }
+
+    delete state.linearIssueListStatus;
+    delete state.linearIssueListAssignee;
+    delete state.linearIssueListTeamId;
+    delete state.linearIssueListTeamIdByRuntime;
+    delete state.linearIssueListPriority;
+
+    state.fileEditorKeymap = normalizeFileEditorKeymap(state.fileEditorKeymap);
+    state.largeTextPasteBehavior = normalizeLargeTextPasteBehavior(state.largeTextPasteBehavior);
+
+    if (state.toolJsonViewMode !== 'summary'
+      && state.toolJsonViewMode !== 'formatted'
+      && state.toolJsonViewMode !== 'raw') {
+      state.toolJsonViewMode = 'summary';
+    }
+
+    if (typeof state.autoSaveEnabled !== 'boolean') {
+      state.autoSaveEnabled = true;
+    }
+
+    state.contextRailHiddenSurfaces = Array.isArray(state.contextRailHiddenSurfaces)
+      ? (state.contextRailHiddenSurfaces as unknown[]).filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+      : [];
+    state.contextRailOrder = Array.isArray(state.contextRailOrder)
+      ? (state.contextRailOrder as unknown[]).filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+      : [];
+    for (const key of ['mobileWorkspaceTabOrder', 'mobileWorkspaceHiddenTabs']) {
+      const value = state[key];
+      state[key] = Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+    }
+
+    state.contextSurfaceZones = zonePlacementSchema.parse(state.contextSurfaceZones);
+
+    if (version < 35) {
+      const panels = sanitizeContextPanelByDirectory(state.contextPanelByDirectory);
+      state.contextPanelByDirectory = migrateContextPanelByDirectoryV35(
+        panels,
+        zonePlacementSchema.parse(state.contextSurfaceZones),
+        () => null,
+      );
+    }
+
+    return state;
+  },
+  partialize: (state) => ({
+    theme: state.theme,
+    isSidebarOpen: state.isSidebarOpen,
+    sidebarFoldedForExpandedZone: state.sidebarFoldedForExpandedZone,
+    sidebarWidth: state.sidebarWidth,
+    contextPanelByDirectory: withoutForeignComparisons(state.contextPanelByDirectory),
+    contextRailOrder: state.contextRailOrder,
+    contextRailHiddenSurfaces: state.contextRailHiddenSurfaces,
+    mobileWorkspaceTabOrder: state.mobileWorkspaceTabOrder,
+    mobileWorkspaceHiddenTabs: state.mobileWorkspaceHiddenTabs,
+    mobileWorkStatusHiddenSections: state.mobileWorkStatusHiddenSections,
+    contextSurfaceZones: state.contextSurfaceZones,
+    contextEditorTreeVisible: state.contextEditorTreeVisible,
+    contextEditorVisible: state.contextEditorVisible,
+    contextEditorTreeWidth: state.contextEditorTreeWidth,
+    contextZoneSizes: state.contextZoneSizes,
+    contextZoneExpandedChatSizes: state.contextZoneExpandedChatSizes,
+    workStatusExpandedSections: state.workStatusExpandedSections,
+    messageQueueExpanded: state.messageQueueExpanded,
+    workStatusScrollTop: state.workStatusScrollTop,
+    workStatusPanelEnabled: state.workStatusPanelEnabled,
+    workStatusHiddenSections: state.workStatusHiddenSections,
+    workStatusSectionOrder: state.workStatusSectionOrder,
+    workStatusSectionOrderExplicit: state.workStatusSectionOrderExplicit,
+    workStatusHiddenSectionsExplicit: state.workStatusHiddenSectionsExplicit,
+    isSessionSwitcherOpen: state.isSessionSwitcherOpen,
+    sidebarSection: state.sidebarSection,
+    settingsPage: state.settingsPage,
+    settingsHasOpenedOnce: state.settingsHasOpenedOnce,
+    settingsProjectsSelectedId: state.settingsProjectsSelectedId,
+    settingsRemoteInstancesSelectedId: state.settingsRemoteInstancesSelectedId,
+    isSessionCreateDialogOpen: state.isSessionCreateDialogOpen,
+    showReasoningTraces: state.showReasoningTraces,
+    expandReasoningWhileStreaming: state.expandReasoningWhileStreaming,
+    activityRenderMode: state.activityRenderMode,
+    autoDeleteEnabled: state.autoDeleteEnabled,
+    autoSaveEnabled: state.autoSaveEnabled,
+    fileEditorWrapLines: state.fileEditorWrapLines,
+    autoDeleteAfterDays: state.autoDeleteAfterDays,
+    autoDeleteLastRunAt: state.autoDeleteLastRunAt,
+    messageLimit: state.messageLimit,
+    fontSize: state.fontSize,
+    uiFontSize: state.uiFontSize,
+    globalDraftStarters: state.globalDraftStarters,
+    codeFontSize: state.codeFontSize,
+    terminalShell: state.terminalShell,
+    terminalLoginShells: state.terminalLoginShells,
+    terminalCloseOnExit: state.terminalCloseOnExit,
+    terminalOpenOnProjectAction: state.terminalOpenOnProjectAction,
+    uiFont: state.uiFont,
+    monoFont: state.monoFont,
+    customUiFont: state.customUiFont,
+    customMonoFont: state.customMonoFont,
+    uiFontWeight: state.uiFontWeight,
+    padding: state.padding,
+    cornerRadius: state.cornerRadius,
+    favoriteModels: state.favoriteModels,
+    hiddenModels: state.hiddenModels,
+    providerOrder: state.providerOrder,
+    collapsedModelProviders: state.collapsedModelProviders,
+    customProviderIcons: state.customProviderIcons,
+    customProviderLogos: state.customProviderLogos,
+    recentModels: state.recentModels,
+    lastSelectedModel: state.lastSelectedModel,
+    recentEfforts: state.recentEfforts,
+    lastUsedEfforts: state.lastUsedEfforts,
+    diffLayoutPreference: state.diffLayoutPreference,
+    diffWrapLines: state.diffWrapLines,
+    diffHideWhitespace: state.diffHideWhitespace,
+    diffFileListMode: state.diffFileListMode,
+    diffFileTreeWidth: state.diffFileTreeWidth,
+    gitChangesViewMode: state.gitChangesViewMode,
+    toolJsonViewMode: state.toolJsonViewMode,
+    nativeNotificationsEnabled: state.nativeNotificationsEnabled,
+    sessionTabsEnabled: state.sessionTabsEnabled,
+    mobileKeepScreenAwake: state.mobileKeepScreenAwake,
+    questionsInChat: state.questionsInChat,
+    notifyOnCompletion: state.notifyOnCompletion,
+    notifyOnError: state.notifyOnError,
+    notifyOnQuestion: state.notifyOnQuestion,
+    summarizeLastMessage: state.summarizeLastMessage,
+    summaryThreshold: state.summaryThreshold,
+    summaryLength: state.summaryLength,
+    maxLastMessageLength: state.maxLastMessageLength,
+    agentControlToolEnabled: state.agentControlToolEnabled,
+    agentScheduleToolEnabled: state.agentScheduleToolEnabled,
+    agentKnowledgeToolEnabled: state.agentKnowledgeToolEnabled,
+    agentTodosToolEnabled: state.agentTodosToolEnabled,
+    agentNotifyToolEnabled: state.agentNotifyToolEnabled,
+    agentTerminalToolEnabled: state.agentTerminalToolEnabled,
+    agentRenderToolEnabled: state.agentRenderToolEnabled,
+    agentBackgroundCommandsToolEnabled: state.agentBackgroundCommandsToolEnabled,
+    subsessionNewTaskPrompt: state.subsessionNewTaskPrompt,
+    permissionDefaultMode: state.permissionDefaultMode,
+    inputSpellcheckEnabled: state.inputSpellcheckEnabled,
+    largeTextPasteBehavior: state.largeTextPasteBehavior,
+    enterToSend: state.enterToSend,
+    enterToSendConfigured: state.enterToSendConfigured,
+    mobileReturnKeySends: state.mobileReturnKeySends,
+    chatWidth: state.chatWidth,
+    copyMessagesAsPlainText: state.copyMessagesAsPlainText,
+    inputBarOffset: state.inputBarOffset,
+    stickyUserHeader: state.stickyUserHeader,
+    savePastedImagesAsFiles: state.savePastedImagesAsFiles,
+    shortcutOverrides: state.shortcutOverrides,
+    fileEditorKeymap: state.fileEditorKeymap,
+    fileEditorVimMappings: state.fileEditorVimMappings,
+  })
+} satisfies PersistOptions<UIStore, unknown>;

@@ -1,0 +1,300 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import { createNotificationTriggerRuntime } from './runtime.js';
+
+const createRuntime = (overrides = {}) => {
+  const emitDesktopNotification = vi.fn(() => true);
+  const broadcastUiNotification = vi.fn();
+  const sendPushToAllUiSessions = vi.fn(async () => {});
+  const runtime = createNotificationTriggerRuntime({
+    readSettingsFromDisk: async () => ({ notificationMode: 'always', nativeNotificationsEnabled: true }),
+    prepareNotificationLastMessage: async ({ message }) => message ?? '',
+    emitDesktopNotification,
+    broadcastUiNotification,
+    sendPushToAllUiSessions,
+    readSessionSummary: async () => ({ title: 'Fix login', modelLabel: 'GPT-5' }),
+    readLastAssistantText: async () => 'All set',
+    ...overrides,
+  });
+  return { runtime, emitDesktopNotification, broadcastUiNotification, sendPushToAllUiSessions };
+};
+
+const record = (overrides = {}) => ({
+  sessionId: 'ses_1',
+  directory: '/work',
+  lastActivityAt: 1,
+  state: {
+    execution: 'idle',
+    runId: 'run_1',
+    needsInput: null,
+    completion: { completionId: 'completion:run_1', outcome: 'succeeded' },
+    completionUnread: true,
+    queuedCount: 0,
+    backgroundWork: false,
+    ...overrides,
+  },
+});
+
+describe('Pi session state notifications', () => {
+  it('sends one ready notification for a succeeded completion', async () => {
+    const { runtime, emitDesktopNotification, broadcastUiNotification, sendPushToAllUiSessions } = createRuntime();
+    await runtime.handleSessionState(record());
+
+    expect(emitDesktopNotification).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'ready',
+      sessionId: 'ses_1',
+    }));
+    expect(broadcastUiNotification).toHaveBeenCalledTimes(1);
+    const [payload, options] = sendPushToAllUiSessions.mock.calls[0];
+    expect(payload.data).toMatchObject({ sessionId: 'ses_1', sessionName: 'Fix login', type: 'ready' });
+    expect(options.requireNoSse).toBe(true);
+    expect(options.isCurrent()).toBe(true);
+  });
+
+  it('deduplicates the same (sessionId, completionId) terminal state', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime();
+    await runtime.handleSessionState(record());
+    await runtime.handleSessionState(record());
+    expect(sendPushToAllUiSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not notify a cancelled, interrupted or already-read completion', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime();
+    await runtime.handleSessionState(record({
+      completion: { completionId: 'cancelled:run_1', outcome: 'cancelled' },
+    }));
+    await runtime.handleSessionState(record({
+      completion: { completionId: 'completion:run_1', outcome: 'interrupted' },
+    }));
+    await runtime.handleSessionState(record({ completionUnread: false }));
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('honors completion and error preferences', async () => {
+    const ready = createRuntime({ readSettingsFromDisk: async () => ({ notifyOnCompletion: false }) });
+    await ready.runtime.handleSessionState(record());
+    expect(ready.sendPushToAllUiSessions).not.toHaveBeenCalled();
+
+    const failed = createRuntime({ readSettingsFromDisk: async () => ({ notifyOnError: false }) });
+    await failed.runtime.handleSessionState(record({
+      completion: { completionId: 'completion:run_1', outcome: 'failed', failure: 'error' },
+    }));
+    expect(failed.sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('sends an error notification for a failed completion', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime();
+    await runtime.handleSessionState(record({
+      completion: { completionId: 'completion:run_1', outcome: 'failed', failure: 'error' },
+    }));
+    expect(sendPushToAllUiSessions.mock.calls[0][0]).toMatchObject({
+      data: { type: 'error', sessionId: 'ses_1' },
+    });
+  });
+
+  it('suppresses notifications in a focused window even with the retired always setting', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime({
+      readSettingsFromDisk: async () => ({ notificationMode: 'always' }),
+      getIsWindowFocused: () => true,
+    });
+    await runtime.handleSessionState(record());
+    await runtime.handleSessionState({ ...record({
+      completion: { completionId: 'completion:failed', outcome: 'failed', failure: 'error' },
+    }), sessionId: 'failed' });
+    await runtime.handleSessionState({ ...record({
+      execution: 'running', completion: null, completionUnread: false,
+      needsInput: { interactionId: 'question', kind: 'tool-response', toolCallId: 'call-1' },
+    }), sessionId: 'question' });
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('ignores the retired subtask and template preferences', async () => {
+    const child = createRuntime({
+      readSettingsFromDisk: async () => ({ notifyOnSubtasks: true }),
+      readSessionMetadata: async () => ({ pialo: { kind: 'operator-child', parentID: 'ses_parent' } }),
+    });
+    await child.runtime.handleSessionState(record());
+    expect(child.sendPushToAllUiSessions).not.toHaveBeenCalled();
+
+    const root = createRuntime({
+      readSettingsFromDisk: async () => ({ notificationTemplates: { completion: { title: 'custom title', message: 'custom body' } } }),
+    });
+    await root.runtime.handleSessionState(record());
+    expect(root.sendPushToAllUiSessions.mock.calls[0][0]).toMatchObject({ title: 'Assistant is ready', body: 'GPT-5 completed the task' });
+  });
+
+  it('skips a subtask completion when subtask notifications are off', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime({
+      readSettingsFromDisk: async () => ({ notifyOnSubtasks: false }),
+      readSessionMetadata: async () => ({ pialo: { kind: 'operator-child', parentID: 'ses_parent' } }),
+    });
+    await runtime.handleSessionState(record());
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('reads only a bounded summary without attaching the session', async () => {
+    const readLastAssistantText = vi.fn(async () => 'All set');
+    const { runtime } = createRuntime({ readLastAssistantText });
+    await runtime.handleSessionState(record());
+    expect(readLastAssistantText).toHaveBeenCalledWith('/work', 'ses_1', 1000);
+  });
+
+  it('honors the question notification preference', async () => {
+    const suppressed = createRuntime({
+      readSettingsFromDisk: async () => ({ notificationMode: 'always', notifyOnQuestion: false }),
+    });
+    await suppressed.runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: { interactionId: 't1', kind: 'tool-response', toolCallId: 'call-1' },
+    }));
+    expect(suppressed.sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('keeps the needs-input tag through the running state that carries it', async () => {
+    const clearApnsNotifications = vi.fn(async () => {});
+    const { runtime, sendPushToAllUiSessions } = createRuntime({ clearApnsNotifications });
+    await runtime.handleSessionState(record({ execution: 'idle', completion: null, completionUnread: false }));
+    await runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: { interactionId: 't1', kind: 'tool-response', toolCallId: 'call-1' },
+    }));
+    expect(sendPushToAllUiSessions).toHaveBeenCalledTimes(1);
+    expect(clearApnsNotifications).not.toHaveBeenCalled();
+  });
+
+  it('clears pushed notifications when a run starts', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime();
+    await runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+    }));
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('notifies an MCP approval as a permission and an ordinary select as a question', async () => {
+    const approval = createRuntime();
+    await approval.runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: {
+        interactionId: 'd1',
+        kind: 'dialog',
+        request: { id: 'd1', sessionId: 'ses_1', kind: 'select', title: 'Allow the write?', options: ['Deny'], purpose: 'approval' },
+      },
+    }));
+    expect(approval.sendPushToAllUiSessions.mock.calls[0][0]).toMatchObject({
+      tag: 'input-ses_1-d1',
+      data: { type: 'permission', sessionId: 'ses_1' },
+    });
+
+    const question = createRuntime();
+    await question.runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: {
+        interactionId: 'd2',
+        kind: 'dialog',
+        request: { id: 'd2', sessionId: 'ses_1', kind: 'select', title: 'Pick one', options: ['One'], anchor: { toolCallId: 'call-1' } },
+      },
+    }));
+    expect(question.sendPushToAllUiSessions.mock.calls[0][0]).toMatchObject({
+      data: { type: 'question', sessionId: 'ses_1' },
+    });
+  });
+
+  it('notifies a tool response question and deduplicates the same interaction', async () => {
+    const { runtime, sendPushToAllUiSessions } = createRuntime();
+    const waiting = record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: { interactionId: 't1', kind: 'tool-response', toolCallId: 'call-1' },
+    });
+    await runtime.handleSessionState(waiting);
+    await runtime.handleSessionState(waiting);
+    expect(sendPushToAllUiSessions).toHaveBeenCalledTimes(1);
+    expect(sendPushToAllUiSessions.mock.calls[0][0].data.type).toBe('question');
+  });
+
+  it('drops a needs-input notification answered while settings are read', async () => {
+    let releaseSettings;
+    const settings = new Promise((resolve) => { releaseSettings = resolve; });
+    const { runtime, sendPushToAllUiSessions } = createRuntime({ readSettingsFromDisk: () => settings });
+    const pending = runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: { interactionId: 't1', kind: 'tool-response', toolCallId: 'call-1' },
+    }));
+    await runtime.handleSessionState(record({
+      execution: 'idle',
+      completion: null,
+      completionUnread: false,
+      needsInput: null,
+    }));
+    releaseSettings({ notificationMode: 'always', nativeNotificationsEnabled: true });
+    await pending;
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('does not send ready for a completion after a new turn starts', async () => {
+    let releaseSettings;
+    const settings = new Promise((resolve) => { releaseSettings = resolve; });
+    let calls = 0;
+    const { runtime, sendPushToAllUiSessions } = createRuntime({
+      readSettingsFromDisk: () => {
+        calls += 1;
+        return calls === 1 ? settings : Promise.resolve({ notificationMode: 'always' });
+      },
+    });
+    const pending = runtime.handleSessionState(record());
+    await runtime.handleSessionState(record({
+      execution: 'running',
+      completion: null,
+      completionUnread: false,
+      needsInput: { kind: 'tool-response', interactionId: 'tool:call-2', toolCallId: 'call-2' },
+    }));
+    releaseSettings({ notificationMode: 'always', nativeNotificationsEnabled: true });
+    await pending;
+    expect(sendPushToAllUiSessions.mock.calls.map(([payload]) => payload.data.type)).toEqual(['question']);
+  });
+
+  it('drops a completion acknowledged while its settings are loading', async () => {
+    const settings = Promise.withResolvers();
+    const { runtime, sendPushToAllUiSessions } = createRuntime({ readSettingsFromDisk: () => settings.promise });
+    const pending = runtime.handleSessionState(record());
+    await runtime.handleSessionState(record({ completionUnread: false }));
+    settings.resolve({ notificationMode: 'always', nativeNotificationsEnabled: true });
+    await pending;
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('drops an in-flight completion after the Pi host is replaced', async () => {
+    const settings = Promise.withResolvers();
+    let generation = 1;
+    const { runtime, sendPushToAllUiSessions } = createRuntime({
+      getHostGeneration: () => generation,
+      readSettingsFromDisk: () => settings.promise,
+    });
+    const pending = runtime.handleSessionState(record());
+    generation += 1;
+    settings.resolve({ notificationMode: 'always', nativeNotificationsEnabled: true });
+    await pending;
+    expect(sendPushToAllUiSessions).not.toHaveBeenCalled();
+  });
+
+  it('clears a delivered completion when its receipt is acknowledged', async () => {
+    const onTagsCleared = vi.fn();
+    const { runtime } = createRuntime({ onTagsCleared });
+    await runtime.handleSessionState(record());
+    await runtime.handleSessionState(record({ completionUnread: false }));
+    expect(onTagsCleared).toHaveBeenCalledWith(['ready-ses_1']);
+  });
+});

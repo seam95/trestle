@@ -1,0 +1,60 @@
+import React from 'react';
+
+import type { RenderEntry, RenderRow } from './types';
+
+export const useTimelineRowIndexes = (rows: RenderRow[], allEntries: RenderEntry[]) => {
+    return React.useMemo(() => {
+        const messageIndexes = new Map<string, number>();
+        const turnIndexes = new Map<string, number>();
+        const rowIndexes = new Map<string, number>();
+        const collapsible = new Map<string, string>();
+        const all = new Map<string, string>();
+        const foldIndexes = new Map<string, number>();
+        const renderedMessageIds = new Set<string>();
+        rows.forEach((row, index) => {
+            rowIndexes.set(row.key, index);
+            if (row.kind === 'ungrouped') {
+                messageIndexes.set(row.entry.message.info.id, index);
+                return;
+            }
+            const { turnId } = row.entry.turn;
+            if (row.kind === 'turn-head') {
+                turnIndexes.set(turnId, index);
+                messageIndexes.set(row.entry.turn.userMessage.info.id, index);
+            } else if (row.kind === 'turn-fold') {
+                foldIndexes.set(turnId, index);
+            } else if (row.kind === 'turn-live-activity') {
+                for (const message of row.group.messages) {
+                    const messageId = message.info.id;
+                    if (!messageIndexes.has(messageId)) messageIndexes.set(messageId, index);
+                    renderedMessageIds.add(messageId);
+                }
+            } else if (row.kind === 'turn-message') {
+                if (!row.slice?.from) {
+                    messageIndexes.set(row.messageId, index);
+                    renderedMessageIds.add(row.messageId);
+                }
+            }
+        });
+        for (const entry of allEntries) {
+            if (entry.kind !== 'turn') continue;
+            const { turnId, assistantMessages } = entry.turn;
+            const fallback = foldIndexes.get(turnId) ?? turnIndexes.get(turnId);
+            assistantMessages.forEach((message) => {
+                const messageId = message.info.id;
+                if (!messageIndexes.has(messageId) && fallback !== undefined) messageIndexes.set(messageId, fallback);
+                all.set(messageId, turnId);
+                if (!renderedMessageIds.has(messageId) && foldIndexes.has(turnId)) {
+                    collapsible.set(messageId, turnId);
+                }
+            });
+        }
+        return {
+            messageIndexMap: messageIndexes,
+            turnIndexMap: turnIndexes,
+            rowIndexByKey: rowIndexes,
+            collapsibleTurnByMessageId: collapsible,
+            turnByAssistantMessageId: all,
+        };
+    }, [allEntries, rows]);
+};

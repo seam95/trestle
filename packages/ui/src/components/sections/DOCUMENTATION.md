@@ -1,0 +1,576 @@
+# Settings sections
+
+Most Settings pages have their own directory. `shared/` holds the page chrome
+and controls every page is built from. Page implementations render inside
+`SettingsPageLayout` and use `SettingsSection` for grouped rows.
+
+`lib/settings/metadata.ts` owns page slugs, sidebar groups, keywords and
+runtime availability. `providers`, `behavior`, `agents`, `skills.installed`,
+`mcp` and `plugins` are in the `host` group. The group drives the Settings
+sidebar order and search. `views/settingsHostPages.ts` maps each `host` page
+slug to the component `SettingsView` renders; the other groups keep their
+branches in `SettingsView.tsx`.
+
+## Autosave belongs to Behavior only
+
+`behavior/` is the only section that uses `shared/SettingsAutosave.tsx`.
+`BehaviorPage` writes two things:
+
+- The global behavior prompt through `/api/behavior/agents-md`. A write sends
+  `{ content, expectedContent }`, so a file changed elsewhere answers 409 and
+  the page reports a conflict instead of overwriting it.
+- Response style settings through `updateDesktopSettings`.
+
+Toggles and selects call `requestSave()` after they set state. Text fields
+save through `SettingsPageLayout`'s `onBlurCapture`. Saves run serially, a
+request during a save queues one follow-up, and a failed save raises an error
+toast. Successful saves are silent.
+
+The page reloads `agents.md` when the window regains focus or becomes visible,
+but leaves the form alone while the user has unsaved edits.
+
+No other section is wired through `useAutosave`. Their controls call a store
+action or a host RPC when the user changes them.
+
+## Providers
+
+`providers/ProvidersPage.tsx` renders the provider settings in four sections.
+
+1. **Connect providers.** `useProviderAuth` reads `providerStatus` and
+   subscribes to `provider.changed` and `provider.login`. Each provider row
+   offers the methods the host reports, `oauth` and `api_key`, and a
+   Disconnect action for a configured provider. A failed status read keeps the
+   previous list and shows the error.
+2. **Custom endpoints.** `useCustomEndpoints` lists, saves, removes and probes
+   OpenAI-compatible endpoints. The form takes a name, base URL, protocol,
+   optional API key and a model list written as `id[:modalities]` per line.
+   The protocol is one of `openai-completions`, `openai-responses` and
+   `anthropic-messages`. Probe is a one-time model discovery; saving the
+   endpoint refreshes the catalog.
+3. **Models.** `usePiModelsCatalog` lists every model with its context window
+   and fallback list. A context override and a comma-separated fallback list
+   are written on blur.
+4. **Pi host environment.** `usePiHostSettings` reads the effective agent
+   directory, stored variable names and restart flag. It sets or unsets host
+   environment variables and chooses the cache warming mode: `off`,
+   `streaming` or `idle`. A change that needs a restart says so in the status
+   line. The same section reads `usePiSettingsStore` for the Pi transport
+   (`auto`, `sse`, `websocket`, `websocket-cached`) and request retry switch
+   and count. A failed Pi settings read shows its error there and disables the
+   controls.
+
+Provider, MCP, skill and package settings each have their own page. The
+Providers page ends with the Pi host environment and no longer embeds another
+settings surface.
+
+`shared/ProviderLoginDialog.tsx` renders a login that the host pushes. It
+handles a pending, completed, failed or cancelled state, shows the
+authorization URL and device code when present, and accepts a pasted redirect
+for MCP logins. A host prompt renders as a select, a secret field or a text
+field, and a login that carries both a host prompt and an MCP redirect renders
+one input rather than two. Cancel and Complete call back into the page that
+owns the login.
+
+## MCP
+
+`mcp/McpSettingsPage.tsx` is a page in the `host` group with no project
+context: it reads `mcp.status` without a directory, so it lists user servers
+and offers the user-level actions. `McpWorkbench` holds the list, editor and
+login flow, and the project capability tab renders the same workbench with
+the project directory. The workbench subscribes to `mcp.status` pushes only
+for its own directory, reloads on `catalog.changed` for the global scope or
+its own directory, and reloads on reconnect. Rows group under User
+(`~/.pi/agent/mcp.json`) and Project (`<directory>/.pi/mcp.json`) and show
+state, transport, exposure and source. The states are `connected`,
+`connecting`, `needs-auth`, `disabled` and `failed`. A row
+shows approved tool names, a warning when an env or header value is a
+command, and the per-file `configErrors` appear above the list. A row whose
+server is off in the global scope says so and disables its switch; the row
+offers the global MCP page. A host snapshot without `globalEnabled` shows the
+host-version note and keeps project switches disabled.
+
+`McpImportPanel` scans Claude Desktop, Claude Code, Cursor, Codex and OpenCode
+through `import.scanMcp`, groups candidates by tool, and imports selected ids
+through `import.runMcp`. Its JSON tab parses `mcpServers`, `servers`, a bare
+map or one server object locally, previews transport, target, risk and the
+disabled flag, then writes each entry through the create-only
+`mcp.addServer`. Project imports with credentials or `auth` are refused.
+
+The editor offers the offline presets (Context7, DeepWiki, Linear, Sentry,
+Playwright) in create mode, keeps unknown fields, parses `KEY=value` lines at
+the first `=`, splits quoted arguments, and warns when an HTTP URL is plain
+HTTP. A test result shows the tool count and the first 24 tool names in a
+collapsed list.
+
+Actions map to Pi WebSocket methods:
+
+| Action | Method |
+|---|---|
+| Enable or disable | `mcp.setServerEnabled` with an explicit `global` or `project` scope |
+| Sign in or out | `mcp.signIn`, `mcp.signOut` |
+| Revoke tool grants | `mcp.revokeToolGrants` |
+| Reload sessions | `mcp.reload` |
+| Read the last 200 log lines | `mcp.getServerLog` |
+| Add a server | `mcp.addServer` |
+| Test one saved server | `mcp.testServer` |
+| Scan other tools or paste JSON | `import.scanMcp`, `import.runMcp`, `mcp.addServer` |
+| Edit a server | `mcp.getConfig`, `mcp.updateServer` |
+| Delete a server | `mcp.removeServer` |
+
+Editing reads the raw config with `mcp.getConfig` first and passes the server
+fingerprint to `mcp.updateServer`. Deleting asks for confirmation and passes the
+fingerprint to `mcp.removeServer`. A fingerprint conflict reports the host error
+without overwriting the file.
+
+A project server in `.pi/mcp.json` loads once the project's `.pi` resources are
+trusted; user servers follow global and project switches without per-project
+approval. The page warns when project trust is missing and links
+to the project's Trust tab. `mcpServerDraft.ts` converts the form into a wire
+config: `stdio` sends `command`, `args` and `env`; HTTP sends `url` and
+`headers`; both set `exposure: "deferred"` when the raw config has none. Editing
+starts from the raw config, so keys the form does not show (`toolExposure`,
+`oauth`) survive an update, and switching transport drops the other transport's
+keys. Environment variables and headers are entered one `KEY=value` per line,
+split at the first `=`, so values may contain more of them. A project entry that
+has no command or URL only overrides user-level fields; the editor keeps its
+transport and saves the fields the entry owns. Argument text that was not
+changed is written back as the original array, so quoted words stay one
+argument.
+
+MCP sign-in pushes use the `mcplogin_` login id. The page owns that login
+through `useMcpSettings`, renders the shared login dialog, and `useProviderAuth`
+ignores those pushes.
+
+## Skills
+
+`skills/SkillsPage.tsx` is a page in the `host` group with two tabs: skills and
+prompt templates. It has no project context, so it lists user and built-in
+skills, creates and imports at the user level, and leaves project switches to
+the project capability tab. `SkillsWorkbench` holds the shared list, editor,
+import panel and prompt templates; the project capability tab renders it with
+the project directory and without its own tab strip.
+
+The skills tab uses `skills.listManaged` and groups entries as Built-in, User
+(`~/.pi/agent/skills`), Project (`<directory>/.pi/skills`) and Alias
+(`.claude`, `.github`, `.gemini`). Each row shows whether the entry is
+effective, disabled, shadowed by a same-name entry, waiting for project trust,
+or off in the global scope. User and built-in entries have a global switch on
+the global page only; the project capability tab gives them a project switch
+plus Inherit global. A project switch is disabled while the global id is off,
+and the row shows Disabled globally with a link to the global Skills page.
+Project and alias entries have a project switch. Package entries show their
+package source and follow the package switch, so they have no row switch.
+Read-only entries open the editor in preview mode.
+
+Creating and editing write the full `SKILL.md` through `skills.save` and
+`skills.remove`; delete confirms first and sends the mtime read from the
+document. A 128 KiB limit comes from the host.
+
+The prompt templates tab uses `prompts.list`, `prompts.read`, `prompts.save`
+and `prompts.remove` against `~/.pi/agent/prompts` and
+`<directory>/.pi/prompts`. Package templates are read-only. Search entries
+`skills.create`, `prompts.list` and `prompts.create` open
+`skills.installed`; `useSkillsTab` switches to the prompts tab before
+`SettingsView` reveals the anchor.
+
+`SkillImportPanel` scans other tools through `import.scanSkills`, groups the
+candidates by tool, and imports the selected ids through `import.runSkills`.
+The panel shows imported, skipped and failed entries separately; a skipped
+target or changed source never blocks the rest of the batch. A scan that finds
+source folders but no skills shows the empty message. Candidates that would be
+written to the same folder name (`skillImportSlug` in `@pialo/contracts`) show
+a duplicate badge on every matching row, so a name the import would skip is
+visible before the run. The badge does not change selection or import behavior.
+The project scope is disabled without an open project.
+
+The shared trust summary decides whether the workbench shows a notice. A
+missing `.pi` trust or pending alias skills link to the project's Trust tab.
+The workbench does not own the trust controls.
+
+## Plugins
+
+`plugins/PluginsPage.tsx` is a page in the `host` group with two sections.
+`BuiltinPluginsSection.tsx` renders the nine user-facing built-in plugins;
+`InstalledPluginsSection.tsx` renders installed packages and standalone local
+plugin files. `builtinPlugins.ts` and `installedPlugins.ts` hold the plugin
+table, the search matching and the grouping, so both stay testable without a
+component.
+
+- `packages.list` fills both sections. Install, update, remove and enable
+  map to `packages.install`, `packages.update`, `packages.remove` and
+  `packages.setEnabled`. A local plugin's switch stores `extension:<path>`
+  through `packages.setResourceEnabled`, scoped by where the file lives.
+- Every built-in plugin has one switch, routed to the store that owns it.
+  `builtin:subagents`, `builtin:subsessions` and `builtin:tool-search` go
+  through `packages.setResourceEnabled`; Code Mode goes through
+  `usePiSettingsStore.update`, which writes `~/.pi/agent/settings.json`; the
+  five Pialo tool switches write `useUIStore` and autosave. The three
+  catalog-driven switches are disabled while their catalog entry is missing,
+  and show no state pill until the host answers.
+- A plugin's own setting lives inside its card. Subsessions embeds
+  `subsessionNewTaskPrompt` and disables it while the plugin is off; subagents
+  and project knowledge link to the pages that own their configuration.
+  Code Mode shows the store's error and a retry while its settings are
+  unreadable, and never blocks the other cards.
+- Packages group as Enabled and Disabled together with local plugins. A
+  package claims the extensions whose `packageSource` and scope match it, so
+  one package installed twice never claims the other scope's files; without
+  `packageSource` it falls back to an `installedPath` prefix match. Claimed
+  extensions add their tool and command counts to the package card and do not
+  appear again as local plugins. A local file the Pi settings exclude is
+  listed as read-only.
+- The scope filter counts built-in, user and project plugins; `all` is their
+  sum. Search matches both sections and leaves only the hits. With a query
+  that hits nothing the page shows one empty state; with no query and an empty
+  installed section it shows the installed empty state; with no query and an
+  empty scope chip it shows that scope's empty state, without a quoted query.
+- Install failures from the catalog's `installFailures` and extension load
+  errors appear in an attention section above the two sections.
+- 子智能体与子会话使用全局插件开关。无项目时仍可查看和切换。目录分别提供已保存的目标和宿主应用状态。插件页在 `catalog.changed` 或重连后重新读取目录。重载失败时，重试会重新提交已保存的目标。
+- The update bar runs `packages.checkUpdates`, lists available updates and
+  runs `packages.update`; `plugins.updates` is the search anchor.
+- `setPackageEnabled` is followed by `listPackages(directory)`. The server's
+  own response is resolved without the current directory and can drop project
+  packages and extensions, so the page replaces it with the authoritative
+  directory catalog.
+
+The page turns on the shared save indicator: the five instance switches, the
+embedded subsession setting and Code Mode all persist through it.
+
+## Project settings
+
+`projects/` owns the Projects page and the project settings panel.
+`ProjectsPage` lists projects and opens a project's worktrees.
+`ProjectSettingsPanel` splits into General, Capability, Trust, Actions,
+Worktrees and Environment tabs through `projectSettingsTabs.ts`.
+
+- Capability renders `ProjectCapabilityTab` for the selected project, with
+  Skills, MCP, Prompt templates and Roles sub-views through
+  `useProjectCapabilityViewStore`. Each sub-view reuses the global workbench
+  (`SkillsWorkbench`, `McpWorkbench` or `AgentsWorkbench`) with the project
+  directory, so project skills, MCP approvals, project prompts and project
+  roles are managed in place. A search
+  target selects the sub-view through `projectCapabilityViewForSearchTarget`,
+  and the container carries the live `projects.capability.*` anchor.
+- General edits name, color and icon, plus the project's default model and
+  effort. `useProjectIdentityForm` prepares the payload, and
+  `useProjectIdentityAutoSave` writes after 450 ms of inactivity, serialized
+  per project id through a shared tail. An icon upload or removal is part of
+  the same snapshot.
+- The same tab edits the shared team setup through
+  `updateSharedProjectSetup` and `updateProjectSetup`: plans directory, trust
+  for the shared file, and the notes and todos repository.
+- Actions edits project action commands through
+  `ProjectActionEditorDialog`.
+- Worktrees lists and manages worktrees through `useProjectWorktrees`.
+- Trust owns `.pi` and `.agents` resource trust and alias-skill
+  acknowledgements. `useProjectTrust` reads and writes
+  `projectTrustSummary`, `project.setPiResourceTrust`,
+  `project.setAliasSkillTrust`, `project.acknowledgeAliasSkills` and
+  `project.deferTrustReview`; it ignores responses for a previous directory and
+  keeps the last summary when a write fails. `deferred` reports that the user
+  chose Review later for every pending item. The MCP approvals moved to the
+  Capability tab, so the Trust tab no longer links to the global MCP page.
+- Environment edits the project's environment variables through
+  `ProjectEnvironmentSection`.
+- `ProjectTrustBanner` explains a missing trust decision when one blocks the
+  project. It reads the same `useProjectTrust` state, offers the quick trust
+  actions, and opens the project's Trust tab for the rest. `Review later`
+  calls `project.deferTrustReview`, which persists the pending items per
+  project; the banner returns after a new item appears and stays hidden while
+  the review is deferred.
+
+## Git identities
+
+`git-identities/` owns `GitIdentitiesSection.tsx` and
+`GitIdentityEditorDialog.tsx`. The section is the Development tab of the
+General page, because a Git identity is global development environment
+data rather than a page of its own. `useGitIdentitiesStore` loads profiles, the
+global identity and the default profile id. Creating, editing, deleting and
+setting the default profile each call the store and report success or failure
+with a toast. The editor dialog handles name, email, signing key and the
+profile fields the store accepts.
+
+## Remote instances
+
+`remote-instances/` owns the Instances tab of the Remote access page for the
+desktop shell. `RemoteInstancesPage` shows saved instances, their status,
+forwards and logs, and imports candidates from the SSH config.
+`useSshConfirmation` asks before a forward binds to all interfaces and before an
+SSH or Pialo password is stored in settings.
+
+## Agents
+
+`agents/AgentsPage.tsx` 是“主机”组的一页，在 Behavior 之后。它列出 `Agent` 工具可以使用的角色，按内置和用户两组显示，并打开 `AgentEditorDialog.tsx` 编辑。`AgentsWorkbench` 是页面和项目能力页共用的列表：全局页传 `directory={null}` 和 `scope="user"`，项目页传项目目录和 `scope="project"`。
+
+- 全局页只管用户级角色，不跟随设置目录里的项目；项目角色在项目设置的能力标签里管理，入口是 `projects.capability.agents`。两边都通过 `agents.list` 读取，区别只在传不传 directory。
+- 一张卡对应一个角色名。同名的高优先级文件覆盖内置角色时，内置卡显示覆盖文件的描述和路径，并标出“已被用户角色覆盖”或“已被项目角色覆盖”，不再单独列出被覆盖的内置行。项目页上，内置角色只在被项目文件覆盖时出现；用户角色不属于项目页，不显示。快照里的 `diagnostics` 作为“配置问题”显示在列表上方，因为一个无效文件会让同名的角色无法运行。
+- 编辑器编辑名称、描述、模型、工具和提示词。模型下拉框的第一项是“继承主会话”，其余选项来自 `model.list` 的 `provider/modelId`。工具区第一项是“继承父聊天的工具”，选中时文件里不写 `tools`；取消后勾选允许的工具，一个也不勾就写入 `tools: []`。候选是 Pi 自带的 7 个工具（`roleTools.ts`），不含 `codemode`、MCP 工具和宿主自己注册的 `TodoWrite`：子智能体的会话不挂 todos 扩展，列出来勾了也调不到。只读角色由快照的 `readOnly` 字段标出，宿主按角色名决定；编辑器对它们只列出 read、grep、find、ls，并在工具区下方说明原因。宿主不带这个字段时编辑器按普通角色列出全部工具。
+- 文件里有候选清单之外的工具名时（MCP 工具、扩展工具），编辑器保留它们并在工具区下方列出，保存时原样写回。只读角色也一样：编辑器只把清单内的工具限制在四个只读项，清单外的名字不动，因为宿主对只读角色也是这样处理的：直接调用的工具钉死在四个之内，带只读标记的 MCP 工具按文件声明放行。
+- `agents/agentSaveInput.ts` 把编辑器的草稿变成 `agents.save` 或 `agents.remove` 的请求。对话框只收集表单里的值，请求里带哪些字段由这个纯函数决定。
+- 有文件的角色可以在编辑器里删除，删除前弹确认框。文件覆盖了内置角色时，按钮改为“还原”：同样是删掉文件，但文案说明内置角色会重新生效。内置角色本身没有文件，第一次编辑时只有“保存”。删除走 `agents.remove`，带上读取时的版本；宿主发现文件已被外部修改时返回 `SESSION_CONFLICT`，编辑器保持打开并显示原因。
+- `agents.save` 和 `agents.remove` 之后，页面用宿主返回的快照替换列表。其余时候，列表只在手动刷新、重连和 `catalog.changed` 推送之后重新读取。
+- 角色页不读取子智能体与子会话插件的开关。插件关闭时角色照常保存，重新开启后在聊天的下一回合使用。
+- 手机端的全局角色页和项目设置页都在白名单里，两个入口都能到达；编辑弹窗在手机上是对话框而不是底部弹层，和现有的技能编辑器一致。
+
+`agents/ModelSelector.tsx` 仍是 `provider/model` 的纯文本输入，供计划任务和待办发送的对话框使用。
+
+## Agents and commands
+
+`commands/AgentSelector.tsx` is a plain text input for an agent name. Session
+dialogs use it for scheduled tasks and todo sends. Command configuration lives
+with the Pi host.
+
+## Pialo settings pages
+
+`pialo/` holds the Pialo-owned settings pages. `PialoSettingsPage`
+dispatches the sidebar slug: `general`, `chat` and `remote-access` render pages
+with tabs, while Appearance, Shortcuts and Voice are single pages.
+
+- **General.** Tabs Regular, Development and Diagnostics. Regular holds the
+desktop app, mobile app, passkey, interface, language and notification
+controls. Development holds environment variables, files and editor,
+terminal, the Git identity section and trusted app links. Diagnostics holds
+the renderer diagnostics of a local desktop and is absent elsewhere, so the
+page builds its tab list from what this runtime shows.
+- **Chat and sessions.** Tabs Messages and input (`ChatSettings`) and Defaults
+and cleanup (`DefaultsSettings`, `SessionRetentionSettings`,
+`SessionContextSettings`).
+- **Remote access.** Tabs Remote instances (`RemoteInstancesPage`) and External
+  Tunnel (`DesktopNetworkSettings` on a local desktop, then `TunnelSettings`).
+  The tunnel tab carries the beta badge.
+
+`AboutSettings` and `AboutReleaseNotes` read the app version and release notes.
+`PialoVisualSettings` and `ThemeAppearancePicker` own theme choices, and
+`ThemeCatalogDialog` imports and previews themes. `LanguageSettings` holds the
+interface language and lives on the General page.
+
+`DefaultsSettings` 通过配置 store 和 Pi 宿主读写全局默认模型与思考级别。两者都是下拉：
+模型按提供商分组列出目录里的模型，第一项是「无」；已保存的模型不在目录里时仍作为一项显示，
+并在行下提示它已不可用。思考等级是「跟随模型默认」加 Pi 的 7 个等级。两个下拉的「无」都用哨兵值，
+因为 Radix Select 不接受空字符串；选项到宿主更新的映射是导出的纯函数。页面并导出
+`SessionContextSettings`，后者渲染 `SessionCompactionSettings`：自动压缩开关和两个
+token 数值，读取失败时禁用控件并显示原因。
+
+`SessionRetentionSettings` 只做自动归档：开关、天数和立即清理。过期会话只归档，
+删除由用户在归档页多选执行；`session-retention.ts` 因此没有删除分支。
+
+`ChatSettings` 的 Composer 区块用共享消息队列 store 提供追问行为（立即插话或排队）。
+`GeneralWorkspaceSettings` 的终端区块把 `shellPath` 与 `npmCommand` 写在
+终端 shell 选择下方，失焦保存，npm 参数经共享命令行解析器往返。
+
+`lib/settings/pageTabs.ts` owns the tab titles, the anchors of each tab and the
+tab an old page slug opens. `stores/settingsTabsStore.ts` holds the selected
+tab of each page. `views/openSettingsTabFor.ts` applies the anchor's tab before
+`SettingsView` opens a search result or a Settings jump, so the reveal finds
+the anchor in the DOM. Settings search also matches a tab's localized title,
+and an old bookmark such as `settings=sessions` opens the tab that absorbed
+that page.
+
+## Shared controls
+
+`shared/` owns:
+
+- `SettingsPageLayout`, `SettingsSidebarLayout`, `SettingsSection` and
+  `SettingsCards` for page structure.
+- `SettingsAutosave` for the Behavior page.
+- `SettingsSortableVisibilityList` for ordered visibility settings.
+- `SettingsProjectSelector` for project-scoped pages.
+- `SettingsColorField`, `SettingsInfoHint`, `SettingsInlineLink`,
+  `SettingsNewBadge` and `SettingsSidebarItem`.
+- `SettingsFieldRow`、`SettingsStackedField`、`SettingsCheckboxRow`、`SettingsRadioGroup` 和 `SettingsChipGroup` 是每个设置界面共用的行与选择控件，对话框也用它们。选项不是一个受控值时，用 `SettingsChipTrack` 和 `SettingsChip` 自己组合，它们是 `SettingsChipGroup` 的轨道和按钮。
+- `EnvironmentVariablesEditor`, shared by host, project and desktop
+  environment sections.
+- `settingsScrollbarClearance.ts` for the content inset under the scrollbar.
+
+## Invariants
+
+- One page owns one save routine. A section that writes its own request reports
+  through the page, so a failure raises one toast.
+- Only `behavior/` uses `SettingsAutosave`. A new autosave page needs a reason
+  stronger than convenience, because every write becomes immediate.
+- A page that can target a project reads `useSettingsDirectory`. The session's
+  live directory is not its source.
+- A provider or MCP action reflects the host answer or push. The page does not
+  keep an optimistic credential or connection state.
+- A rejected project server stays visible and off. Approval is a separate
+  action, and the fingerprint is sent with it.
+- An empty read stays distinct from a failed read. A failed list keeps the
+  previous rows and shows the error.
+- A dialog that writes on confirm leaves nothing on disk when it is cancelled.
+- A read for a previous Settings directory never replaces the current one.
+  MCP, Skills, Plugins and project trust all drop late responses.
+- Editing an MCP server starts from `mcp.getConfig` and keeps the keys the form
+  does not own. Updates and deletes send the fingerprint.
+- 角色编辑器的保存目标在打开时固定：范围、目录、`sourceName` 和 `expectedVersion` 都取自打开的那一刻。范围由所在页面决定，全局页是用户，项目页是项目；目录是项目页的项目目录，全局页没有目录。
+- 角色页只显示与当前目录相符的快照。同一目录的刷新失败则保留原有的行并显示错误。
+- 编辑器保存时原样带回 `thinking` 和 `maxTurns`。表单不显示这两个字段，宿主返回的定义里有什么就写回什么。`tools` 由表单的勾选决定：继承时不写，否则写勾选结果加上文件里清单之外的工具名。
+- 编辑器的“继承主会话”在保存请求里是空模型，即不写 `model` 字段。
+- 保存遇到 `SESSION_CONFLICT` 时，编辑器保持打开并保留草稿，重新读取的列表和只读的“磁盘上的版本”显示服务端内容。页面不提供覆盖磁盘的操作。
+- 冲突文案按保存请求是否带版本号区分：带版本号是“磁盘上被修改”，不带的只能是“同名角色已存在”。两种都附上宿主返回的原始消息，因为宿主对这两种情况都用 `SESSION_CONFLICT`。新建冲突时按名称与范围在快照里找“磁盘上的版本”。
+- 模型目录还在读取时不显示“模型不在目录中”，否则每次打开都会先闪一条并不成立的警告。
+- A package toggle reloads the directory catalog. The direct response is only
+  used when no project is selected.
+
+## Testing
+
+Run the section suites with:
+
+```sh
+bun test packages/ui/src/components/sections
+```
+
+`mcp/__tests__/McpSettingsPage.test.tsx` covers the server list, filters, raw
+config editing, fingerprints, deletion and MCP login pushes.
+`skills/__tests__/SkillsPage.test.tsx` covers scope groups, search, trust links
+and stale directories. `plugins/__tests__/PluginsPage.test.tsx` covers package
+groups, linked extensions, install, removal and the catalog reload after a
+toggle. `agents/AgentsPage.test.tsx` covers the role groups, the merged card
+of an overridden built-in, the save request with tools, the project sub-view,
+restore and delete with their confirmations, the draft kept after a conflict,
+and the reload on `catalog.changed`. `agents/agentSaveInput.test.ts` covers
+how a draft becomes a save or remove request. The model dropdown
+itself is a base-ui Select, which happy-dom cannot open, so picking a model
+there is verified in the running app. `projects/ProjectTrustTab.test.tsx` covers trust writes, alias
+acknowledgements and stale responses.
+`behavior/BehaviorPage.test.tsx` covers the autosave contract and the conflict
+answer. `shared/SettingsAutosave.test.tsx` covers serialization, follow-up
+writes and failure reporting. Project identity tests live beside
+`useProjectIdentityForm` and `useProjectIdentityAutoSave`.
+
+## Decisions
+
+### 密码和局域网设置的位置
+
+外部隧道标签页集中提供桌面主机的网络访问设置。密码和局域网设置仅在本机桌面实例显示，设备配对入口也跳到这里。它们和通用页的 Linux 标题栏设置各自保存后重启。合并后这组设置在远程访问页的外部隧道标签上，同页的第一个标签是远程实例。
+
+### 为什么外观页只剩主题、字体和间距
+
+聊天字号跟随界面字号，时间格式和每周起始日跟随地区，运行中会话的动画跟随系统的减少动态效果设置，
+PWA 安装选项只在浏览器里出现。无框的 Windows 和 Linux 窗口控件固定在右侧、经典样式。字体区保留界面字体、
+代码字体、界面字号、代码字号、界面字重和间距密度：终端和编辑器原来各有一个字号，现在共用代码字号，
+读到的旧值（任一字号）在用户选新值之前当作合并值。字重和间距密度按用户要求保留。
+语言在后来的合并里移到通用页，因为它属于应用层面的设置，和通知、桌面应用放在同一页后，外观页只剩看得见的外观。
+
+### 为什么通用页的面板区只剩会话标签页
+
+按项目分标签页、面板动画和始终显示滚动条都固定为默认值：标签页全局共享，面板动画跟随系统的减少动态
+效果设置，滚动条在指针离开后隐藏。Dock 角标固定开启，终端快捷键栏只在触摸设备上显示。登录 Shell、
+Shell 退出关闭标签页和项目操作打开终端按用户要求保留。
+
+### 为什么文件偏好回到文件区
+
+显示点文件在文件树工具栏切换，和显示被忽略文件并排。文件移动总是先确认，查看器自己记住每个文件的
+预览或源码选择。受信任的应用链接没有记录时整块隐藏，设置搜索也不列出它。
+
+### 为什么 Git 偏好不放在设置页
+
+更改视图在更改列表的分组标题上切换，Gitmoji 按钮常驻提交框，被 git 忽略的文件在文件树工具栏切换。用户看着列表就能改列表，Git 设置页只剩身份管理。
+
+### 为什么自动清理只归档
+
+过期删除会连带子会话，而且没有撤销。归档可逆，删除留给归档页的多选操作，用户在那里能看到完整列表再决定。
+
+### 为什么删除前总是确认
+
+删除会话、从归档区删除和删除文件夹都先打开确认对话框，没有“不再询问”的开关。行内快速删除按钮是显式的永久删除动作，保持直接执行。
+
+### Why project trust lives in Projects and not Skills or MCP
+
+Trust applies to every project resource: settings, extensions, skills, prompts,
+agents and MCP servers. A switch on the Skills or MCP page would edit one part
+of that decision while the other pages kept reading it. The Trust tab sits next
+to the project it belongs to, and the capability pages link to it. The chat
+banner shares the same state instead of holding a second copy.
+
+### Why packages and extensions share the Plugins page
+
+A package is what a user installs; the extensions it loads are how it takes
+effect. Splitting them makes a package row that says nothing about its tools and
+an extension row whose source is hard to find. The page links them by
+`packageSource` and scope, falling back to `installedPath`, groups packages and
+local plugin files by enabled state, and keeps built-in plugins in their own
+section above.
+
+### Why the catalog-driven built-in switches are disabled while the entry is missing
+
+Subagents, subsessions and tool search read their on-state from the catalog.
+Before the first `packages.list` answer, after it fails, or on an older host
+that omits the entry, there is nothing to show. Rendering the switch as on would
+promise a state the page does not know, and rendering it as off invites a toggle
+that re-sends the saved target. The switch waits for the entry instead, and the
+other six plugins stay usable because they read their own stores.
+
+### Why Code Mode reads its own store instead of the catalog
+
+Code Mode lives in `~/.pi/agent/settings.json`, the file Pi itself reads, so it
+is the one built-in plugin that `pi-trust.json` does not own. The card binds to
+`usePiSettingsStore`, loads once on mount through `usePiSettingsLoad`, and shows
+the store's error text verbatim, so a corrupt settings file or a failed save is
+visible where the user just clicked.
+
+### Why setPackageEnabled re-fetches the directory catalog
+
+`packages.setEnabled` resolves its list without the current directory. Its
+response contains user packages and an empty extension list, so applying it
+directly clears project packages and loaded extensions from the page. After the
+toggle, the page calls `listPackages(directory)` and applies that snapshot. When
+no project is selected, the response is already the full list and is used
+directly.
+
+### Why the role editor edits tools but leaves thinking and the turn limit out of the form
+
+设计文档让设置页编辑名称、描述、提示词和模型。思考级别和回合上限只能在文件里写对：回合上限只约束子智能体，思考级别要看模型支持哪几档。把它们放进表单，就要为它们各做一套校验和说明，而宿主已经会校验文件。编辑器把读到的值原样写回，所以经设置页保存不会丢掉文件里的高级字段。
+
+工具不同：内置工具只有固定的几个，候选清单可以直接列出来；一个角色能用什么，是用户在设置页最想改的事。候选清单只收宿主自带的工具，不收 `codemode` 和 MCP 工具：MCP 工具跟着父会话的快照走，子智能体起不了父会话没有的 server，按工具名勾选没有意义。文件里写在清单之外的工具名原样保留，所以在文件里手写的 `mcp__*` 不会因为一次保存而丢失。
+
+### Why an override folds into the built-in card
+
+被覆盖的内置角色和覆盖它的文件是同一个角色名的两份定义。分两张卡显示，用户看到的是“内置 reviewer 已被覆盖”和一张用户 reviewer，要自己把两行对上。合成一张卡，卡上写的是覆盖文件的内容和路径，并说明它覆盖了内置角色，编辑打开的就是覆盖文件，还原就是删掉它。
+
+### Why a role conflict shows the saved version instead of offering an overwrite
+
+宿主在版本冲突时只返回错误码和消息，不带磁盘上的内容。 Behavior 页遇到同样的问题时也是保留草稿、让用户重新打开页面。一个“覆盖”按钮会丢掉磁盘上的外部修改，而用户在两个版本都在屏幕上时可以自己合并：复制需要的内容，重新打开角色，再编辑已保存的版本。
+
+### Why the host pages are rendered from a map
+
+`settingsHostPages.ts` 让页面 slug 对应组件的关系成为一张表，`SettingsView` 只在表里查一次。其它组的页面在渲染前各有自己的准备步骤，所以还留在原来的分支里。
+
+### Why the global skill switch stays on the global page and out of the project tab
+
+用户和内置技能的生效值是 `globalEnabled && (projectOverride ?? true)`。全局开关写的是 `pi-trust.json` 顶层的 `globalDisabledSkills`，影响所有项目。项目页只回答“这个项目要不要覆盖全局值”，所以用户和内置技能的行只放项目开关和恢复继承。在项目页放一个全局开关，用户在项目上下文里的一次点击会改到其他所有项目，行里两个同样粗细的开关也分不清该拨哪个。全局关闭时行内显示“已在全局关闭”并提供到全局技能页的入口，MCP 行是同样的做法。
+
+### Why notifications, Git identities and diagnostics live on the General page
+
+After the earlier cleanup each of those pages was one short block, and three
+sidebar entries for them crowded a sidebar that already runs past a screen.
+They belong to the same subject as the page that absorbed them: the app's own
+behavior, a machine-level development setting and what a user troubleshoots on
+this device. The three tabs keep the page from turning into one long list. The
+Development and Diagnostics tabs carry the rows, so a search result or a
+Settings link opens the tab that renders its anchor.
+
+### Why Chat and Sessions share one page
+
+Both words name the same corner of the app: what a new conversation starts
+with, what happens to the message you send while a turn runs, and when an old
+conversation is archived or compacted. As two sidebar entries users guessed
+wrong about which one held the default model or the queue behavior. Two tabs
+keep the same controls in one place, and the Messages and input tab keeps the
+chat controls together as before.
+
+### Why Remote instances and External tunnel share the Remote access page
+
+They answer one question: how another device reaches this instance. Pairing a
+phone needs LAN access from the tunnel tab, and a remote instance is another
+way to reach the same thing. Tabs rather than one list because each half is
+long and works on its own; the tunnel tab keeps the beta badge, since remote
+instances are not beta.
+
+### 为什么 5 个以内的短选项用分段按钮
+
+同一个选择在一页是下拉、在另一页是分段按钮，用户要重新认一遍控件。规范是：2 到 5 个短标签的互斥选项用 `SettingsChipGroup`，6 个及以上或来自数据的列表用 `Select`，标签是长句时用 `SettingsRadioGroup`。
+
+上限取 5，因为朗读服务商已经有 5 个分段的先例，而会话有效期的 6 个选项横排就开始换行。lint 规则 `pialo/no-short-enum-select` 拦住设置界面上写死的短选项 `Select`，从数据生成的列表它不判断。
+
+项目动作的适用平台可以多选，「全部」代表空列表，不是一个受控值。它用 `SettingsChipTrack` 和 `SettingsChip` 组合，外观和 `SettingsChipGroup` 一致。

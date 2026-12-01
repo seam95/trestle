@@ -1,0 +1,152 @@
+import { expect, test } from 'bun:test';
+import { Window } from 'happy-dom';
+
+const browser = new Window({ url: 'http://localhost/' });
+Object.assign(globalThis, {
+    window: browser,
+    document: browser.document,
+    navigator: browser.navigator,
+    localStorage: browser.localStorage,
+    sessionStorage: browser.sessionStorage,
+    Node: browser.Node,
+    Element: browser.Element,
+    HTMLElement: browser.HTMLElement,
+    Event: browser.Event,
+    MutationObserver: browser.MutationObserver,
+    ResizeObserver: browser.ResizeObserver,
+    getComputedStyle: browser.getComputedStyle.bind(browser),
+    requestAnimationFrame: browser.requestAnimationFrame.bind(browser),
+    cancelAnimationFrame: browser.cancelAnimationFrame.bind(browser),
+    IS_REACT_ACT_ENVIRONMENT: true,
+});
+
+const { act } = await import('react');
+const { createRoot } = await import('react-dom/client');
+const { EffortSlider } = await import('./EffortSlider');
+
+const levels = ['low', 'medium', 'high', 'max'];
+const labels = { title: 'Thinking level', default: 'Default' };
+const setValue = Object.getOwnPropertyDescriptor(browser.HTMLInputElement.prototype, 'value')?.set;
+
+type SliderRun = (controls: {
+    slider: HTMLInputElement;
+    picks: (string | undefined)[];
+    text: () => string;
+    moveTo: (index: number) => Promise<void>;
+    bubbledKeys: string[];
+}) => Promise<void>;
+
+const renderSlider = async (value: string | null | undefined, run: SliderRun) => {
+    const picks: (string | undefined)[] = [];
+    const bubbledKeys: string[] = [];
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+        await act(async () => root.render(
+            <div onKeyDown={(event) => bubbledKeys.push(event.key)}>
+                <EffortSlider levels={levels} value={value} onSelect={(level) => picks.push(level)} labels={labels} />
+            </div>,
+        ));
+        const slider = container.querySelector<HTMLInputElement>('input[type="range"]');
+        if (!slider || !setValue) throw new Error('Slider fixture missing');
+        await run({
+            slider,
+            picks,
+            text: () => container.textContent ?? '',
+            bubbledKeys,
+            moveTo: async (index) => {
+                await act(async () => {
+                    setValue.call(slider, String(index));
+                    slider.dispatchEvent(new window.Event('input', { bubbles: true }));
+                });
+            },
+        });
+    } finally {
+        await act(async () => root.unmount());
+        container.remove();
+    }
+};
+
+test('the thumb sits one step past Default at the current level', async () => {
+    await renderSlider('high', async ({ slider, text }) => {
+        expect(slider.value).toBe('3');
+        expect(slider.min).toBe('0');
+        expect(slider.max).toBe('4');
+        expect(slider.getAttribute('aria-valuetext')).toBe('High');
+        expect(slider.getAttribute('aria-label')).toBe('Thinking level');
+        expect(text()).toContain('Thinking level');
+        expect(text()).toContain('Default');
+        expect(text()).toContain('Max');
+    });
+});
+
+test('an inherited or unsupported level leaves the thumb on Default', async () => {
+    for (const value of [undefined, null, 'xhigh']) {
+        await renderSlider(value, async ({ slider }) => {
+            expect(slider.value).toBe('0');
+            expect(slider.getAttribute('aria-valuetext')).toBe(value ? 'Xhigh' : 'Default');
+        });
+    }
+});
+
+test('Home, End and the vertical arrows stay on the thumb for the native control', async () => {
+    await renderSlider('high', async ({ slider, bubbledKeys }) => {
+        for (const key of ['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'Escape']) {
+            await act(async () => {
+                slider.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+            });
+        }
+        expect(bubbledKeys).toEqual(['ArrowRight', 'Escape']);
+    });
+});
+
+test('moving the thumb reports the level under it, and Default at the start', async () => {
+    await renderSlider('high', async ({ moveTo, picks, slider }) => {
+        expect(slider.value).toBe('3');
+        await moveTo(1);
+        await moveTo(4);
+        await moveTo(0);
+        expect(picks).toEqual(['low', 'max', undefined]);
+    });
+});
+
+test('a drag fills the track as it goes and submits only the level it lands on', async () => {
+    await renderSlider('medium', async ({ slider, picks }) => {
+        const field = slider.closest<HTMLElement>('.effort-slider-field');
+        expect(field).not.toBeNull();
+        expect(setValue).toBeDefined();
+        if (!setValue) return;
+        await act(async () => {
+            slider.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+            setValue.call(slider, '2.6');
+            slider.dispatchEvent(new window.Event('input', { bubbles: true }));
+        });
+        expect(field?.style.getPropertyValue('--effort-ratio')).toBe('0.6500');
+        expect(field?.getAttribute('data-dragging')).toBe('true');
+        expect(picks).toEqual([]);
+        await act(async () => {
+            slider.dispatchEvent(new window.Event('pointerup', { bubbles: true }));
+        });
+        expect(picks).toEqual(['high']);
+        expect(field?.getAttribute('data-dragging')).toBeNull();
+    });
+});
+
+const railState = () => {
+    const rail = document.querySelector<HTMLElement>('.effort-slider__rail');
+    const fill = document.querySelector<HTMLElement>('.effort-slider-field')?.style.getPropertyValue('--effort-ratio');
+    return { max: rail?.getAttribute('data-max') ?? null, fill };
+};
+
+test('the top level marks the track', async () => {
+    await renderSlider('high', async () => {
+        expect(railState()).toEqual({ max: null, fill: '0.7500' });
+    });
+    await renderSlider(undefined, async () => {
+        expect(railState()).toEqual({ max: null, fill: '0.0000' });
+    });
+    await renderSlider('max', async () => {
+        expect(railState()).toEqual({ max: 'true', fill: '1.0000' });
+    });
+});

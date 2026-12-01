@@ -1,0 +1,55 @@
+# `@pialo/contracts`
+
+Pure TypeScript protocol and domain contract package shared by `@pialo/ui`, `@pialo/web`, and `@pialo/electron`.
+
+## Scope and Exports
+
+Entry point: `src/index.ts`, re-exporting seven runtime-agnostic modules:
+
+| Module | Contents |
+|---|---|
+| `src/piProtocol.ts` | Type-only mirrors of `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` shapes plus wire models (`WireModel`, `ModelRef`, `RefreshedModels`, `SessionState`, `SessionCompletion`, `PiEvent`, `SessionEventPayload`, `SessionStats`, `SessionQueueState`, `SessionSummary`, `ExtUiRequest`/`ExtUiResponse`, `RefImage`, `WireImage`, `WireAgentMessage`, `TranscriptMessage`, `WireBashExecution`). `WireNestedToolCall`/`WireNestedCallsSummary` mirror the nested calls a tool made (`nestedCalls` on `WireToolResultMessage`), and `tool_execution_*` events carry an optional `parentToolCallId`. |
+| `src/piEcosystem.ts` | MCP 服务器视图与操作结果、项目资源信任摘要、包和技能目录、会话树、命令，以及子智能体和后台命令快照。`WireBackgroundCommand.directory` 可选，用于兼容旧宿主；支持该字段的宿主发送命令启动时的规范化目录。子智能体摘要可选包含 `model`、`thinking`（最近一次执行解析后的模型与思考级别）、`name`、`stoppedBy`、`toolUses`、`durationMs`、`contextMode` 和 `worktree`；执行摘要可选包含 `stoppedBy`、`toolUses` 和 `durationMs`。`SubagentProgress` 描述实时快照。新增字段保持可选，以兼容旧客户端和历史记录。 || `src/domain.ts` | 通用线协议类型、provider 认证和登录状态、自定义端点、模型与宿主设置、会话状态、连接欢迎帧及会话创建选项。`HostDefaultModelSetting` 和 `HostDefaultModelUpdate` 描述全局默认模型及思考级别。`HostPiSettings` 和 `HostPiSettingsUpdate` 描述 Pi 核心设置（transport、队列投递模式、compaction、retry、按模型思考等级、shell 路径、npm 命令与 Code Mode 开关）。 |
+| `src/errors.ts` | 类型化错误码 `WS_ERROR_CODES`、`WsErrorCode`、`isWsErrorCode` 和 `WireError`。 |
+| `src/sessionTodos.ts` | 会话级 Todo 列表的领域类型：条目状态 `SESSION_TODO_STATUSES`、条目 `SessionTodoItem`、作用域 `SessionTodoScope`、快照 `SessionTodosSnapshot` 与变更推送 `SessionTodosChangedPush`。条目只有 `content`、`status`、`activeForm` 三个字段，`revision` 是服务端内存快照的修订号，冷会话从分支懒派生后从 `0` 开始。 |
+| `src/wsProtocol.ts` | 协议常量、107 个 RPC 方法、16 个服务端推送频道、双向帧类型及 `isWsMethodName`。Pi WebSocket 路径为 `/api/pi/ws`。 |
+| `src/pure.ts` | Side-effect-free predicates and normalizers (`SESSION_TITLE_MAX_LENGTH`, `sameModel`, `isRefImage`, `isSessionWorking`, `canMarkCompletionUnread`, `assistantToolCallsAreExecutable`, `normalizeSessionTitle`, `resolveForkTitle`, `isRetriedAttempt`, `base64EncodedLength`, `skillImportSlug` with `SKILL_IMPORT_SLUG_MAX_LENGTH`). |
+
+`skillImportSlug` is the folder name an imported skill is written under: case and punctuation fold into one name, so `PDF Tools` and `pdf-tools` collide. The host refuses a target that already exists, and the settings import panel marks candidates that share a slug before the run, so both sides read one rule.
+
+`session.state` 和 `session.stateList` 可通过 `turnStartedAt` 返回当前回合起点。后台工作延续当前回合时，记录可处于 `idle` 并保留这个字段。开始时间与 `lastActivityAt` 使用同一宿主时钟。`session.stateList` 可同时返回快照生成时间 `serverTime`，供客户端换算已运行时长。两个字段均为可选，兼容旧客户端和宿主。
+
+`session.todosGet` 是工作状态面板使用的只读方法，按 `SessionTodoScope`（宿主为会话解析的目录加会话 ID）返回一个会话的 Todo 列表。列表由模型调用的 `TodoWrite` 工具整份替换，全部条目完成时清空为 `[]`。服务端每次改变列表后在 `session.todosChanged` 上推送 `SessionTodosChangedPush`，客户端按修订号丢弃较旧的快照；重连后的权威读取可以覆盖更高的本地修订号。
+
+发送提示词时可以附带 `PromptDisplay`。实时用户消息和历史消息使用同一结构。`contextParts` 保留用户附加的结构化上下文。会话引用只存标签需要的字段，引用全文随模型输入发送。图片名称按对应消息中保留的图片顺序排列。`session.navigateTree` 和 `session.prompt` 可携带预期叶节点；宿主核对分支后才执行，`null` 表示空根。提示词允许其后追加的模型、思考级别和会话标题记录，其他分支变更返回错误。
+
+`session.steer` 接受可选的 `submitted: true`。宿主仍按 steering 规则交付已提交的消息，队列快照只公布待用户处理的条目。`session.removeQueued` 的索引指向快照中对应的队列。旧客户端省略该字段时，宿主继续公开该条目。
+
+`SUBAGENTS_PLUGIN_ID`、`SUBSESSIONS_PLUGIN_ID` 和 `TOOL_SEARCH_PLUGIN_ID` 是由 `pi-trust.json` 管理开关的三个内置插件 ID，同时用作 `packages.list` 返回条目的 `path` 与 `id`。`WireExtensionEntry.scope` 区分用户级与项目级扩展；`packageSource` 标出扩展归属的已安装包，有值时前端把该扩展汇总到包卡片下，不提供独立开关。两者均为可选，旧宿主省略时前端按路径归入用户级。
+
+## Hard Boundaries
+
+- `session_model_changed` 是会话的 Pi 推送事件，携带宿主确认的模型和思考级别。
+
+Enforced statically by `tools/oxlint/pialo/rules/contracts-boundaries.ts` and `tsconfig.json` (`types: []`, `lib: ["ES2023"]`):
+
+- No `node:*` built-in imports.
+- No imports (not even `import type`) from `@earendil-works/pi-coding-agent`.
+- Imports from `@earendil-works/pi-*` must be type-only (`import type` / `export type`), never value imports.
+- No imports from any other `@pialo/*` workspace package.
+- No relative imports escaping `packages/contracts/src/`; internal relative imports require `.js` specifiers (`pialo/server-js-specifiers`).
+- Runtime `dependencies` stay empty so browser bundles and published CLI installs never pull server or Node dependencies through contracts.
+
+## Packaging and Version Parity
+
+- Exports `.` via `types` (`./dist/index.d.ts`), `pialo-source` (`./src/index.ts`), and `default` (`./dist/index.js`).
+- Published publicly alongside `@pialo/web` with identical versions; `@pialo/contracts` must always publish before `@pialo/web`.
+
+## Validation
+
+```bash
+bun run --cwd packages/contracts build
+bun run --cwd packages/contracts type-check
+bun run --cwd packages/contracts lint
+bun run --cwd packages/contracts test
+```

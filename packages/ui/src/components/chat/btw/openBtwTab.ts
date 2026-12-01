@@ -1,0 +1,23 @@
+import { useUIStore } from '@/stores/useUIStore';
+import { useBtwStore } from '@/stores/useBtwStore';
+import { buildBtwTabDedupeKey } from '@/stores/ui/contextTabs';
+
+export const openBtwTab = (
+  directory: string,
+  parentSessionId: string,
+  options?: { pending?: boolean; label?: string | null },
+): void => {
+  if (!directory || !parentSessionId) return;
+  const label = options?.label?.trim() || 'btw';
+  useUIStore.getState().openContextPanelTab(directory, {
+    mode: 'chat',
+    dedupeKey: buildBtwTabDedupeKey(parentSessionId),
+    label,
+    sessionTitleFallback: label,
+    ownerSessionId: parentSessionId,
+  });
+  useBtwStore.getState().setPanelState(
+    parentSessionId,
+    options?.pending ? { collapsed: false, pending: true } : { collapsed: false },
+  );
+};

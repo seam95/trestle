@@ -1,0 +1,244 @@
+import { expect, test } from "bun:test"
+import { WS_METHODS } from "@pialo/contracts"
+
+import { parseMethodResult, parseServerFrame, parseSessionSummary } from "./ws-schemas"
+
+test("accepts a shared default model change and rejects invalid thinking levels", () => {
+  const push = {
+    channel: "host.defaultsChanged",
+    data: { configured: true, model: { provider: "magpie-pialo", id: "vendor/model" }, thinkingLevel: "high" },
+  }
+  expect(parseServerFrame(JSON.stringify(push))).toEqual({ kind: "push", push })
+  const unreadable = { ...push, data: null }
+  expect(parseServerFrame(JSON.stringify(unreadable))).toEqual({ kind: "push", push: unreadable })
+  expect(parseServerFrame(JSON.stringify({ ...push, data: { ...push.data, thinkingLevel: "unknown" } }))).toBeNull()
+})
+
+test("keeps a subagent's model and thinking level in list and transcript results", () => {
+  const summary = {
+    childSessionId: "child-1",
+    role: "reviewer",
+    model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+    thinking: "high",
+    description: "Review the diff",
+    status: "running",
+    startedAt: 1,
+  }
+  expect(parseMethodResult(WS_METHODS.subagentList, { subagents: [summary] })).toEqual({ subagents: [summary] })
+  expect(parseMethodResult(WS_METHODS.subagentTranscript, { summary, messages: [] })).toEqual({ summary, messages: [] })
+})
+
+test("decodes host Pi settings results and pushes", () => {
+  const settings = {
+    transport: "websocket",
+    steeringMode: "all",
+    followUpMode: "one-at-a-time",
+    compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+    retry: { enabled: true, maxRetries: 3 },
+    modelThinkingLevels: { "openai/gpt-5": "high" },
+    shellPath: null,
+    npmCommand: ["pnpm", "--silent"],
+    codemodeEnabled: true,
+  }
+  expect(parseMethodResult(WS_METHODS.hostPiSettingsGet, settings)).toEqual(settings)
+  expect(parseMethodResult(WS_METHODS.hostPiSettingsSet, settings)).toEqual(settings)
+
+  const push = { channel: "host.piSettingsChanged", data: settings }
+  expect(parseServerFrame(JSON.stringify(push))).toEqual({ kind: "push", push })
+  const unreadable = { ...push, data: null }
+  expect(parseServerFrame(JSON.stringify(unreadable))).toEqual({ kind: "push", push: unreadable })
+  expect(parseServerFrame(JSON.stringify({
+    ...push,
+    data: { ...settings, transport: "carrier-pigeon" },
+  }))).toBeNull()
+  expect(parseServerFrame(JSON.stringify({
+    ...push,
+    data: { ...settings, compaction: { ...settings.compaction, reserveTokens: -1 } },
+  }))).toBeNull()
+})
+
+test("decodes managed catalog results and catalog.changed pushes", () => {
+  const managed = {
+    id: "user:skills/review/SKILL.md",
+    name: "review",
+    description: "Review changes",
+    path: "/agent/skills/review/SKILL.md",
+    scope: "user" as const,
+    enabled: true,
+    readOnly: false,
+    shadowed: false,
+    effective: true,
+    admitted: true,
+    globalEnabled: true,
+    projectOverride: null,
+    disableModelInvocation: false,
+  }
+  const snapshot = { directory: null, skills: [managed] }
+  expect(parseMethodResult(WS_METHODS.skillsListManaged, snapshot)).toEqual(snapshot)
+
+  const document = {
+    id: managed.id,
+    content: "---\nname: review\n---\n\nBody.\n",
+    metadata: {
+      name: managed.name,
+      description: managed.description,
+      scope: managed.scope,
+      path: managed.path,
+      readOnly: false,
+      mtimeMs: 12,
+      disableModelInvocation: false,
+    },
+  }
+  const saveResult = {
+    document,
+    snapshot,
+    refresh: { completed: [managed.path], deferred: [], failed: [] },
+  }
+  expect(parseMethodResult(WS_METHODS.skillsSave, saveResult)).toEqual(saveResult)
+  expect(parseMethodResult(WS_METHODS.promptsList, {
+    directory: null,
+    prompts: [{
+      id: "user:prompts/review.md",
+      name: "review",
+      description: "Review",
+      path: "/agent/prompts/review.md",
+      scope: "user",
+      readOnly: false,
+    }],
+  })).toMatchObject({ prompts: [{ id: "user:prompts/review.md" }] })
+
+  const push = { channel: "catalog.changed", data: { scope: "project", directory: "/project" } }
+  expect(parseServerFrame(JSON.stringify(push))).toEqual({ kind: "push", push })
+  expect(parseServerFrame(JSON.stringify({ ...push, data: { scope: "elsewhere", directory: null } }))).toBeNull()
+})
+
+test("keeps the hot reload state and the package origin of extension entries", () => {
+  const catalog = {
+    packages: [{ source: "npm:fixture-plugin", scope: "user" as const, enabled: true, installedPath: "/agent/extensions/fixture-plugin" }],
+    extensions: [
+      { path: "/agent/extensions/fixture-plugin/index.ts", tools: ["fixture_tool"], commands: ["/fixture"], scope: "user" as const, packageSource: "npm:fixture-plugin" },
+      { path: "/agent/extensions/local.ts", id: "extension:/agent/extensions/local.ts", tools: [], commands: [], enabled: true, activationState: "applying" as const },
+      { path: "builtin:subsessions", id: "builtin:subsessions", tools: ["start_session"], commands: [], enabled: false, activationState: "failed" as const },
+    ],
+    skills: [],
+    prompts: [],
+    themes: [],
+    installFailures: [],
+  }
+  expect(parseMethodResult(WS_METHODS.packagesList, catalog)).toEqual(catalog)
+})
+
+test("decodes agent definition results and keeps the fields the role editor does not show", () => {
+  const definition = {
+    source: "user:agents/worker.md",
+    scope: "user",
+    file: "agents/worker.md",
+    name: "worker",
+    description: "Fixes the fixture",
+    prompt: "FIXER PROMPT",
+    model: "fixture/child",
+    thinking: "medium",
+    tools: ["read", "edit"],
+    maxTurns: 12,
+    version: "v1",
+    effective: true,
+  }
+  const snapshot = {
+    directory: null,
+    projectTrusted: false,
+    definitions: [definition],
+    diagnostics: [{ source: "user:agents/broken.md", file: "agents/broken.md", name: "broken", reason: "the file has no prompt" }],
+  }
+
+  expect(parseMethodResult(WS_METHODS.agentsList, snapshot)).toEqual(snapshot)
+  expect(parseMethodResult(WS_METHODS.agentsSave, { definition, snapshot })).toEqual({ definition, snapshot })
+  expect(() => parseMethodResult(WS_METHODS.agentsSave, { definition: { ...definition, scope: "team" }, snapshot })).toThrow()
+  expect(() => parseMethodResult(WS_METHODS.agentsSave, { definition: { ...definition, thinking: "deep" }, snapshot })).toThrow()
+})
+
+test("reads a flat session todo snapshot and rejects invalid items", () => {
+  const snapshot = {
+    revision: 2,
+    todos: [
+      { content: "Write tests", status: "in_progress", activeForm: "Writing tests" },
+      { content: "Ship it", status: "completed", activeForm: "Shipping it" },
+    ],
+  }
+
+  expect(parseMethodResult(WS_METHODS.sessionTodosGet, snapshot)).toEqual(snapshot)
+
+  const push = { channel: "session.todosChanged", data: { directory: "/project", sessionId: "ses_a", ...snapshot } }
+  expect(parseServerFrame(JSON.stringify(push))).toEqual({ kind: "push", push })
+
+  for (const revision of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+    expect(() => parseMethodResult(WS_METHODS.sessionTodosGet, { ...snapshot, revision })).toThrow()
+  }
+  expect(() => parseMethodResult(WS_METHODS.sessionTodosGet, { revision: 2 })).toThrow()
+  expect(() => parseMethodResult(WS_METHODS.sessionTodosGet, { revision: 2, todos: [{ content: "Task", status: "done", activeForm: "Doing" }] })).toThrow()
+  expect(() => parseMethodResult(WS_METHODS.sessionTodosGet, { revision: 2, todos: [{ content: "Task", status: "pending", activeForm: "" }] })).toThrow()
+  // SAFETY: these removed method names are passed on purpose, to prove the result map no longer holds them.
+  const removedMethods = ["session.todosAdd", "session.todosRemove"] as never[]
+  for (const method of removedMethods) expect(() => parseMethodResult(method, snapshot)).toThrow()
+  expect(parseServerFrame(JSON.stringify({ ...push, data: { ...push.data, revision: -1 } }))).toBeNull()
+  expect(parseServerFrame(JSON.stringify({ ...push, data: { ...push.data, sessionId: "" } }))).toBeNull()
+})
+
+test("session.fork reports a cancelled fork without a session and rejects a null session on its own", () => {
+  expect(parseMethodResult(WS_METHODS.sessionFork, { session: null, cancelled: true })).toEqual({ session: null, cancelled: true })
+  expect(() => parseMethodResult(WS_METHODS.sessionFork, { session: null })).toThrow()
+})
+
+test("keeps extended subsession lineage fields and briefOwed on session summaries", () => {
+  const summary = {
+    sessionId: "child",
+    directory: "/tmp/project",
+    title: "Child",
+    model: null,
+    thinkingLevel: "medium",
+    isStreaming: false,
+    messageCount: 0,
+    updatedAt: 1,
+    live: true,
+    lineage: {
+      kind: "subsession",
+      parentSessionId: "parent",
+      name: "review-bot",
+      sharedCheckout: true,
+      startedBy: "offer",
+      worktreeBranch: "pialo/subagent-x",
+    },
+    briefOwed: true,
+  }
+  expect(parseSessionSummary(summary)).toEqual(summary)
+})
+
+test("decodes subsession proposal pushes and RPC results", () => {
+  const proposal = {
+    proposalId: "task_0123456789ab",
+    parentSessionId: "parent",
+    title: "Follow up",
+    prompt: "Fix the flaky test",
+    background: "Context",
+    context: "fresh",
+    status: "pending",
+    createdAt: 1,
+    expiresAt: 2,
+  }
+  const push = { channel: "subsession.proposalsChanged", data: { parentSessionId: "parent", proposals: [proposal] } }
+  expect(parseServerFrame(JSON.stringify(push))).toEqual({ kind: "push", push })
+  expect(parseMethodResult(WS_METHODS.subsessionListProposals, { proposals: [proposal] })).toEqual({ proposals: [proposal] })
+  expect(parseMethodResult(WS_METHODS.subsessionDismissProposal, { dismissed: true })).toEqual({ dismissed: true })
+  expect(parseMethodResult(WS_METHODS.subsessionStartProposal, {
+    session: {
+      sessionId: "child",
+      directory: "/tmp/project",
+      title: "Child",
+      model: null,
+      thinkingLevel: "medium",
+      isStreaming: false,
+      messageCount: 1,
+      updatedAt: 1,
+      live: true,
+    },
+  })).toMatchObject({ session: { sessionId: "child" } })
+})

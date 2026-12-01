@@ -1,0 +1,33 @@
+{
+  "name": "@pialo/contracts",
+  "version": "0.2.2",
+  "private": false,
+  "type": "module",
+  "description": "Shared wire contracts between the Pialo UI and the Pialo host",
+  "files": [
+    "dist",
+    "package.json"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "pialo-source": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "type-check": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint -c ../../oxlint.config.ts --report-unused-disable-directives src",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "oxlint": "1.93.0",
+    "typescript": "~7.0.2"
+  }
+}

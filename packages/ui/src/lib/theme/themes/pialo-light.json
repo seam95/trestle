@@ -1,0 +1,113 @@
+{
+  "metadata": {
+    "id": "pialo-light",
+    "name": "Pialo",
+    "variant": "light",
+    "description": "Neutral cool-slate surfaces with crisp hairline borders, high-contrast ink controls, and restrained clay accents (light variant)",
+    "version": "2.0.0",
+    "author": "Pialo",
+    "tags": [
+      "light",
+      "brand",
+      "neutral",
+      "minimal",
+      "studio"
+    ]
+  },
+  "colors": {
+    "primary": {
+      "base": "#c6613f",
+      "hover": "#b05232",
+      "active": "#984427",
+      "muted": "#c6613f80"
+    },
+    "surface": {
+      "background": "#fcfcfb",
+      "foreground": "#161616",
+      "muted": "#f5f5f4",
+      "mutedForeground": "#5c5c5a",
+      "elevated": "#ffffff",
+      "overlay": "#16161624",
+      "subtle": "#f1f1ef"
+    },
+    "interactive": {
+      "border": "#16161617",
+      "selection": "#16161612",
+      "borderHover": "#1616162e",
+      "focusRing": "#c6613f59",
+      "cursor": "#161616",
+      "hover": "#1616160a",
+      "active": "#16161614"
+    },
+    "status": {
+      "error": "#c23b33",
+      "warning": "#9a5b13",
+      "success": "#2a7a3e",
+      "successForeground": "#ffffff",
+      "info": "#184f95"
+    },
+    "syntax": {
+      "base": {
+        "background": "#f8f8f7",
+        "comment": "#6b6e72",
+        "keyword": "#8b3a9c",
+        "string": "#236b3e",
+        "number": "#a65416",
+        "function": "#1d58a8",
+        "variable": "#1f2328",
+        "type": "#0f6e7d",
+        "operator": "#b23b35"
+      },
+      "tokens": {
+        "stringEscape": "#161616",
+        "variableProperty": "#8a5a08",
+        "className": "#3f4ea8",
+        "punctuation": "#636569",
+        "url": "#184f95"
+      },
+      "highlights": {
+        "diffAdded": "#227637",
+        "diffRemoved": "#bf3a33",
+        "diffModified": "#1e639e",
+        "diffModifiedBackground": "#1e639e1c"
+      }
+    },
+    "pr": {
+      "blocked": "#c6613f",
+      "merged": "#6d4db8"
+    },
+    "chat": {
+      "userMessageBackground": "#f1f1ef",
+      "divider": "#e4e4e1",
+      "background": "#fcfcfb"
+    },
+    "markdown": {
+      "link": "#184f95",
+      "linkHover": "#103b73",
+      "inlineCode": "#24593a",
+      "inlineCodeBackground": "#efefed",
+      "blockquote": "#5c5c5a",
+      "blockquoteBorder": "#d8d8d4",
+      "listMarker": "#5c5c5a99",
+      "italic": "#161616"
+    },
+    "tools": {
+      "border": "#16161617",
+      "icon": "#5c5c5a",
+      "title": "#161616",
+      "description": "#5c5c5a",
+      "edit": {
+        "addedBackground": "#2276371e",
+        "removedBackground": "#bf3a331e",
+        "lineNumber": "#6b6b68"
+      }
+    }
+  },
+  "config": {
+    "transitions": {
+      "fast": "120ms ease",
+      "normal": "200ms ease",
+      "slow": "300ms ease"
+    }
+  }
+}

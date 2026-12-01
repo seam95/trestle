@@ -1,0 +1,20 @@
+import { describe, expect, it } from 'vitest';
+
+describe('lazy-loaded route module exports', () => {
+  it.each([
+    ['./git/index.js', [
+      'computeIntegratePlan',
+      'createBranch',
+      'deleteProfile',
+      'getCommitSummaries',
+      'listStashes',
+    ]],
+    ['./tts/index.ts', ['createTtsService', 'TTS_VOICES']],
+  ])('%s keeps the exports its routes load dynamically', async (specifier, names) => {
+    const routeModule = await import(specifier);
+
+    for (const name of names) {
+      expect(routeModule[name], `${specifier} must export ${name}`).toBeDefined();
+    }
+  });
+});

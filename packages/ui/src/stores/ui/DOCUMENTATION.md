@@ -1,0 +1,61 @@
+# UI store composition
+
+## Ownership
+
+`../useUIStore.ts` creates the single Zustand store, attaches devtools and
+persistence, and preserves the public imports used by every UI runtime.
+This folder owns its state contract, initial values, persistence, context-tab
+transitions, and action groups.
+
+Action factories receive the same store's `set`, `get`, and API. Calls between
+groups go through `get()` so they use the current state and actions.
+`contextTabs.ts` normalizes tab identities and targets. `contextPanelState.ts`
+owns directory-panel transformations and saved-panel sanitization.
+Neighbouring stores still own terminal state and the files view's open paths.
+
+## Invariants
+
+- There is one `useUIStore` instance for all action groups.
+- Initial arrays, maps, templates, and keyboard preferences are created when
+  the store initializer runs.
+- Session-scoped tabs (`session:<id>`, `btw:<parent>`, `pi-subagent:<parent>:<child>`,
+  `subagent-session:<child>`) carry their parent in `ownerSessionId` and their
+  runtime in `ownerKey`. File, Git, diff and terminal tabs carry neither, so
+  they stay visible across every main session. Read paths filter by the current
+  runtime and main session; a tab whose owner is another session is never
+  rendered, activated or counted, even when two runtimes reuse the same IDs.
+- `ownerViews` remembers the last active tab and open state of the chat and
+  subagents panels per main session, capped at eight entries. Only a chat or
+  subagents tab is remembered; a zone showing a directory-level surface records
+  a closed session view, so switching directories never turns that surface into
+  an open session panel. Switching sessions saves the old view and restores the
+  new one. The restore resolves each zone once: a zone that shows a
+  directory-level surface keeps it; a remembered view that points at a
+  directory-level tab is ignored, including views saved by builds before this
+  rule. Otherwise it prefers the remembered session tab, then the panel's
+  default landing (the session's `/btw` or the fixed subagents summary), and
+  closes when nothing is left.
+- The subagents summary tab (`subagents`) sits first in its zone. It cannot be
+  closed, dragged, or evicted by the per-mode limit, and closing the last detail
+  activates it. Closing, batch close and the close shortcut all skip it.
+- Version 35 moves old `chat` Pi details into `subagents` and restores their
+  parent and runtime owner from the key. It also moves an old read-only
+  `session:` child into `subagent-session:` only after loaded metadata confirms
+  its parent; ordinary side sessions stay in `chat`. A child whose metadata
+  arrives after startup is migrated then, without waiting for a session switch.
+  Rebuilt active references keep another valid surface already shown in the
+  target zone. Running the migration twice yields the same tabs.
+- 本地偏好使用 `pialo.ui-store` 键。版本 35 迁移旧子智能体标签；版本 34 读取旧数据时把原 `verbose` 读作 `detailed`，
+  删除已移除的 `activityCollapseTiming`，并丢弃回复范围偏好；v32 保存的 `compact` 不再被改写。
+- Context-tab actions retain their terminal and files-view side effects.
+- Browser tab IDs share one module-level sequence across user and agent tabs.
+- Consumers continue to import the store, public types, constants, and helpers
+  from `../useUIStore.ts`.
+
+## Decisions
+
+### Why action groups share the store
+
+Each group needs current values from other groups, and callers subscribe to
+the existing combined state. Separate Zustand stores would change subscription
+and persistence behavior, so these modules only compose the original store.

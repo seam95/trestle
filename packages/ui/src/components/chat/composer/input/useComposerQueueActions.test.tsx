@@ -1,0 +1,205 @@
+import React, { act } from 'react';
+import { Window } from 'happy-dom';
+import { describe, expect, test } from 'bun:test';
+import { createRoot } from 'react-dom/client';
+
+import type { MessageQueueTarget, QueuedMessage } from '@/stores/messageQueueStore';
+import type { AttachedFile } from '@/stores/types/sessionTypes';
+import { useInputStore } from '@/sync/input-store';
+
+import { useComposerQueueActions } from './useComposerQueueActions';
+
+type Dependencies = Parameters<typeof useComposerQueueActions>[0];
+
+// SAFETY: the hook only reads these dependency fields; the doubles stand in for the hooks that own them.
+const asDependencies = (value: unknown): Dependencies => value as Dependencies;
+
+const target: MessageQueueTarget = { runtimeKey: 'local', directory: '/repo', sessionId: 'ses_1' };
+
+const renderSendQueued = async () => {
+  const win = new Window({ url: 'http://localhost' });
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, Element: win.Element, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(values).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value });
+  const submitCalls: unknown[] = [];
+  const handleSubmit = async (options?: unknown) => {
+    submitCalls.push(options);
+  };
+  const dependencies = asDependencies({
+    inlineContext: { isMobileCommentOpen: () => false },
+    attachmentWork: { waitForPendingAttachments: async () => false },
+    i18n: { t: (key: string) => key },
+    draftText: { setMessage: () => {}, confirmedMentionsRef: { current: new Set<string>() }, composerText: { get: () => '' } },
+    editorState: { composerRef: { current: null } },
+    sendHandlers: { handleQueueMessageRef: { current: async () => {} }, handleSubmitRef: { current: handleSubmit } },
+    sendAvailability: { getCurrentInputSnapshot: () => ({ message: '', hasContent: false }) },
+    sessionScope: {
+      currentSessionId: 'ses_1', inputMode: 'normal', sendHeldByMissingFolderRef: { current: () => false },
+      consumePendingSyntheticParts: () => null, projectActionsRef: { current: {} },
+      clearAttachedFiles: () => {}, chatDraftIdentity: null,
+    },
+    queueState: { messageQueueTarget: target, addToQueue: async () => {}, popQueuedToInput: async () => null },
+    language: {
+      readSessionMentionsBeforeSend: async () => true, availableSkills: [],
+      sessionMentionsIn: () => [], rememberSessionMentions: () => {},
+    },
+    selection: { currentProviderId: 'provider', currentModelId: 'model', mailboxTarget: null, currentVariant: null },
+    mentionAttachments: {
+      sanitizeAttachmentsForSend: (files: unknown) => files,
+      prepareReadOnSendMentions: async () => ({ status: 'ok', prepared: [] }),
+      extractInlineFileMentions: (text: string) => ({ sanitizedText: text, attachments: [] }),
+    },
+    draftHistory: { restoreDraft: () => {} },
+    props: { scrollToLatest: () => {} },
+    preferences: { isMobile: false },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const Host = () => {
+    const actions = useComposerQueueActions(dependencies);
+    return <button type="button" onClick={() => actions.handleQueuedMessageSend('queued-1')}>send queued</button>;
+  };
+  try {
+    await act(async () => root.render(<Host />));
+    await act(async () => container.querySelector('button')?.click());
+    return submitCalls;
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    await win.happyDOM.close();
+  }
+};
+
+type QueueDependencies = Parameters<typeof useComposerQueueActions>[0];
+
+const mountQueueActions = async (overrides: {
+  sessionScope?: Partial<QueueDependencies['sessionScope']>;
+  selection?: Partial<QueueDependencies['selection']>;
+  queueState?: Partial<QueueDependencies['queueState']>;
+  language?: Partial<QueueDependencies['language']>;
+  mentionAttachments?: Partial<QueueDependencies['mentionAttachments']>;
+  draftHistory?: Partial<QueueDependencies['draftHistory']>;
+} = {}) => {
+  const win = new Window({ url: 'http://localhost' });
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, Element: win.Element, Event: win.Event, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(values).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value });
+  const forkTarget: MessageQueueTarget = { runtimeKey: 'local', directory: '/repo', sessionId: 'ses_fork' };
+  const queued: unknown[] = [];
+  const input = useInputStore.getState();
+  const forkSessionScope = {
+    inputMode: 'normal', sendHeldByMissingFolderRef: { current: () => false },
+    consumePendingSyntheticParts: input.consumePendingSyntheticParts, projectActionsRef: { current: {} },
+    clearAttachedFiles: input.clearAttachedFiles, chatDraftIdentity: null, isBtwActive: true, isPromotedBtwSession: false,
+  };
+  const forkSelection = {
+    currentProviderId: 'main-provider', currentModelId: 'main-model', mailboxTarget: null, currentVariant: null,
+    effectiveBtwSelection: { model: { providerId: 'btw-provider', modelId: 'btw-model' }, variant: null },
+  };
+  const forkQueueState = { messageQueueTarget: forkTarget, addToQueue: async (target: MessageQueueTarget, message: { sendConfig?: unknown; context?: unknown }) => { queued.push({ target, sendConfig: message.sendConfig, context: message.context }); }, popQueuedToInput: async () => null };
+  const forkLanguage = {
+    readSessionMentionsBeforeSend: async () => true, availableSkills: [],
+    sessionMentionsIn: () => [{ kind: 'session', sessionId: 'ses_other', title: 'Other', contextText: 'other' }], rememberSessionMentions: () => {},
+  };
+  const forkMentionAttachments = {
+    sanitizeAttachmentsForSend: (files: unknown) => files,
+    prepareReadOnSendMentions: async (texts: string[]) => ({ status: 'ok', prepared: [], asked: texts.length }),
+    extractInlineFileMentions: () => ({ sanitizedText: 'btw follow-up', attachments: [{ filename: 'main-note.txt' }] }),
+  };
+  const dependencies = asDependencies({
+    inlineContext: { isMobileCommentOpen: () => false, hasDrafts: false, attachmentsToSend: () => [], inlineDraftTarget: null, consumeDrafts: () => [] },
+    attachmentWork: { waitForPendingAttachments: async () => false },
+    i18n: { t: (key: string) => key },
+    draftText: { setMessage: () => {}, confirmedMentionsRef: { current: new Set<string>() }, composerText: { get: () => 'btw follow-up' } },
+    editorState: { composerRef: { current: null } },
+    sendHandlers: { handleQueueMessageRef: { current: async () => {} }, handleSubmitRef: { current: async () => {} } },
+    sendAvailability: { getCurrentInputSnapshot: () => ({ message: 'btw follow-up', hasContent: true }) },
+    sessionScope: { ...forkSessionScope, ...overrides.sessionScope },
+    queueState: { ...forkQueueState, ...overrides.queueState },
+    language: { ...forkLanguage, ...overrides.language },
+    selection: { ...forkSelection, ...overrides.selection },
+    mentionAttachments: { ...forkMentionAttachments, ...overrides.mentionAttachments },
+    draftHistory: { restoreDraft: () => {}, ...overrides.draftHistory },
+    props: { scrollToLatest: () => {} },
+    preferences: { isMobile: true },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  let actions: ReturnType<typeof useComposerQueueActions> | undefined;
+  const Host = () => {
+    actions = useComposerQueueActions(dependencies);
+    return null;
+  };
+  const dispose = async () => {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    await win.happyDOM.close();
+  };
+  await act(async () => root.render(<Host />));
+  return { actions: actions!, queued, dispose };
+};
+
+describe('queueing while btw is active', () => {
+  // On mobile the composer stays bound to the parent session. A queued follow-up
+  // must go to the fork, with the fork's model, or it lands in the main thread.
+  // It follows the same context rules as a direct btw send: the boundary instruction,
+  // and none of the parent's pending context, session references or file mentions.
+  test('queues onto the fork with the btw model and only btw context', async () => {
+    const pendingParentContext = { text: 'parent-conflict-instructions', synthetic: true };
+    useInputStore.getState().setPendingSyntheticParts([pendingParentContext]);
+    const { actions, queued, dispose } = await mountQueueActions();
+
+    await act(async () => actions.handleQueueMessage());
+
+    const [entry] = queued as Array<{ target: MessageQueueTarget; sendConfig: { providerID: string }; context: Array<{ kind: string; text?: string }> }>;
+    expect(entry.target.sessionId).toBe('ses_fork');
+    expect(entry.sendConfig.providerID).toBe('btw-provider');
+    expect(entry.context.map((part) => part.kind === 'synthetic' ? part.text?.slice(0, 21) : part.kind)).toEqual(['You are in a btw sess']);
+    expect(useInputStore.getState().getPendingSyntheticParts()).toEqual([pendingParentContext]);
+    await dispose();
+  });
+
+  // The user may leave the btw draft before the host answers an edit; the row's text and
+  // files belong to the draft that showed the row, not to whichever draft is shown by then.
+  test('an edit restores into the draft that owned the row', async () => {
+    const forkDraft = { runtimeKey: 'local', directory: '/repo', sessionId: 'ses_fork' } as const;
+    const attachment: AttachedFile = { id: 'picture', filename: 'shot.png', file: new File([], 'shot.png'), mimeType: 'image/png', size: 0, dataUrl: 'data:image/png;base64,AA==', source: 'local' };
+    const row: QueuedMessage = { id: 'queued-1', content: 'shot.png look here', text: 'shot.png look here', attachments: [attachment], createdAt: 1 };
+    let release: (row: QueuedMessage | null) => void = () => {};
+    const released = new Promise<QueuedMessage | null>((resolve) => { release = resolve; });
+    const restored: Array<{ owner: unknown; text: string }> = [];
+    const { actions, dispose } = await mountQueueActions({
+      sessionScope: { chatDraftIdentity: forkDraft },
+      queueState: { popQueuedToInput: () => released },
+      draftHistory: { restoreDraft: (owner: unknown, text: string) => { restored.push({ owner, text }); } },
+    });
+
+    let editing: Promise<void> | undefined;
+    await act(async () => { editing = Promise.resolve(actions.handleQueuedMessageEdit('queued-1')); });
+    useInputStore.getState().selectAttachmentDraft({ runtimeKey: 'local', directory: '/repo', sessionId: 'ses_parent' });
+    await act(async () => { release(row); await editing; });
+
+    expect(restored).toEqual([{ owner: forkDraft, text: 'shot.png look here [shot.png]' }]);
+    expect(useInputStore.getState().getAttachedFiles(forkDraft)).toEqual([attachment]);
+    expect(useInputStore.getState().getAttachedFiles({ runtimeKey: 'local', directory: '/repo', sessionId: 'ses_parent' })).toEqual([]);
+    await dispose();
+  });
+});
+
+describe('queued message send', () => {
+  // A running session rejects a plain prompt. The queued row must steer so the
+  // message reaches the turn the user is watching instead of failing.
+  test('steers instead of prompting so a running session accepts it', async () => {
+    const submitCalls = await renderSendQueued();
+
+    expect(submitCalls).toEqual([
+      { queuedOnly: true, queuedMessageId: 'queued-1', delivery: 'steer' },
+    ]);
+  });
+});

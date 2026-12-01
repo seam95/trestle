@@ -1,0 +1,52 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [
+      "vite/client",
+      "@types/dom-speech-recognition",
+      "node"
+    ],
+    "paths": {
+      "@/*": [
+        "../ui/src/*",
+        "./src/*"
+      ],
+      "@web/*": [
+        "./src/*"
+      ],
+      "@pialo/ui/*": [
+        "../ui/src/*"
+      ],
+      "@pialo/web/*": [
+        "./src/*"
+      ]
+    }
+  },
+  "include": [
+    "src",
+    "../ui/src/**/*.d.ts"
+  ],
+  "references": [
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../ui/tsconfig.build.json"
+    }
+  ]
+}

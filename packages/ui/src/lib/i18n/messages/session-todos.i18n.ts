@@ -1,0 +1,92 @@
+export const sessionTodosI18n = {
+  en: {
+    'chat.workStatus.tasks.progress': '{done} of {total} done',
+    'chat.workStatus.tasks.loadFailed': 'The session todos could not be loaded.',
+    'chat.workStatus.tasks.retry': 'Try again',
+    'chat.agentStatus.todos.update': 'updating the todo list',
+  },
+  de: {
+    'chat.workStatus.tasks.progress': '{done} von {total} erledigt',
+    'chat.workStatus.tasks.loadFailed': 'Die Sitzungs-To-dos konnten nicht geladen werden.',
+    'chat.workStatus.tasks.retry': 'Erneut versuchen',
+    'chat.agentStatus.todos.update': 'aktualisiert die To-do-Liste',
+  },
+  fr: {
+    'chat.workStatus.tasks.progress': '{done} sur {total} terminées',
+    'chat.workStatus.tasks.loadFailed': "Les tâches de la session n'ont pas pu être chargées.",
+    'chat.workStatus.tasks.retry': 'Réessayer',
+    'chat.agentStatus.todos.update': 'met à jour la liste des tâches',
+  },
+  nl: {
+    'chat.workStatus.tasks.progress': '{done} van {total} gedaan',
+    'chat.workStatus.tasks.loadFailed': 'De sessietaken konden niet worden geladen.',
+    'chat.workStatus.tasks.retry': 'Opnieuw proberen',
+    'chat.agentStatus.todos.update': 'werkt de takenlijst bij',
+  },
+  es: {
+    'chat.workStatus.tasks.progress': '{done} de {total} hechas',
+    'chat.workStatus.tasks.loadFailed': 'No se pudieron cargar las tareas de la sesión.',
+    'chat.workStatus.tasks.retry': 'Reintentar',
+    'chat.agentStatus.todos.update': 'actualizando la lista de tareas',
+  },
+  ja: {
+    'chat.workStatus.tasks.progress': '{total}件中{done}件完了',
+    'chat.workStatus.tasks.loadFailed': 'セッションのToDoを読み込めませんでした。',
+    'chat.workStatus.tasks.retry': '再試行',
+    'chat.agentStatus.todos.update': 'ToDoリストを更新中',
+  },
+  'pt-BR': {
+    'chat.workStatus.tasks.progress': '{done} de {total} concluídas',
+    'chat.workStatus.tasks.loadFailed': 'Não foi possível carregar as tarefas da sessão.',
+    'chat.workStatus.tasks.retry': 'Tentar novamente',
+    'chat.agentStatus.todos.update': 'atualizando a lista de tarefas',
+  },
+  uk: {
+    'chat.workStatus.tasks.progress': 'Виконано {done} з {total}',
+    'chat.workStatus.tasks.loadFailed': 'Не вдалося завантажити завдання сеансу.',
+    'chat.workStatus.tasks.retry': 'Спробувати знову',
+    'chat.agentStatus.todos.update': 'оновлює список завдань',
+  },
+  ko: {
+    'chat.workStatus.tasks.progress': '{total}개 중 {done}개 완료',
+    'chat.workStatus.tasks.loadFailed': '세션 할 일을 불러오지 못했습니다.',
+    'chat.workStatus.tasks.retry': '다시 시도',
+    'chat.agentStatus.todos.update': '할 일 목록을 업데이트하는 중',
+  },
+  pl: {
+    'chat.workStatus.tasks.progress': 'Ukończono {done} z {total}',
+    'chat.workStatus.tasks.loadFailed': 'Nie udało się wczytać zadań sesji.',
+    'chat.workStatus.tasks.retry': 'Spróbuj ponownie',
+    'chat.agentStatus.todos.update': 'aktualizuje listę zadań',
+  },
+  'zh-CN': {
+    'chat.workStatus.tasks.progress': '已完成 {done}/{total}',
+    'chat.workStatus.tasks.loadFailed': '无法加载会话待办。',
+    'chat.workStatus.tasks.retry': '重试',
+    'chat.agentStatus.todos.update': '正在更新待办列表',
+  },
+  'zh-TW': {
+    'chat.workStatus.tasks.progress': '已完成 {done}/{total}',
+    'chat.workStatus.tasks.loadFailed': '無法載入工作階段待辦。',
+    'chat.workStatus.tasks.retry': '重試',
+    'chat.agentStatus.todos.update': '正在更新待辦列表',
+  },
+  tr: {
+    'chat.workStatus.tasks.progress': '{total} öğeden {done} tanesi tamam',
+    'chat.workStatus.tasks.loadFailed': 'Oturum yapılacakları yüklenemedi.',
+    'chat.workStatus.tasks.retry': 'Yeniden dene',
+    'chat.agentStatus.todos.update': 'yapılacaklar listesini güncelliyor',
+  },
+  ar: {
+    'chat.workStatus.tasks.progress': 'اكتمل {done} من {total}',
+    'chat.workStatus.tasks.loadFailed': 'تعذر تحميل مهام الجلسة.',
+    'chat.workStatus.tasks.retry': 'إعادة المحاولة',
+    'chat.agentStatus.todos.update': 'يحدّث قائمة المهام',
+  },
+  he: {
+    'chat.workStatus.tasks.progress': 'הושלמו {done} מתוך {total}',
+    'chat.workStatus.tasks.loadFailed': 'לא ניתן היה לטעון את משימות הסשן.',
+    'chat.workStatus.tasks.retry': 'ניסיון נוסף',
+    'chat.agentStatus.todos.update': 'מעדכן את רשימת המשימות',
+  },
+} as const;

@@ -1,0 +1,583 @@
+import React from 'react';
+import { isInvisibleText } from '@/lib/invisibleText';
+import {
+  Streamdown,
+  Block,
+  defaultComponents,
+  type BlockProps,
+  type Components,
+  type HighlightResult,
+  type StreamdownProps,
+} from 'streamdown';
+import type { Pluggable } from 'unified';
+import type { Part } from '@/lib/pi/model';
+import type { Theme } from '@/types/theme';
+import { cn } from '@/lib/utils';
+import { useOptionalThemeSystem } from '@/contexts/useThemeSystem';
+import { getDefaultTheme } from '@/lib/theme/themes';
+import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
+import { isMobileSurfaceRuntime } from '@/lib/runtimeSurface';
+import { Icon } from '@/components/icon/Icon';
+import { useUIStore } from '@/stores/useUIStore';
+import { getMarkdownSelectionText, normalizeMarkdownCopyContent } from './markdown/selectionMarkdown';
+import { cloneSelectionContent } from './markdown/selectionRange';
+import { copyMarkdownToClipboard, copyTextToClipboard } from '@/lib/clipboard';
+import { getRuntimeKey, subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
+import { FadeInOnReveal } from './message/FadeInOnReveal';
+import type { ToolPopupContent } from './message/types';
+import { getMarkdownCjk, getMarkdownProcessingOptions, markdownMath, remarkLiteralText } from './markdown/streamdownPlugins';
+import { remarkEmojiShortcodes } from './markdown/remarkEmojiShortcodes';
+import type { EmojiShortcodes } from '@/lib/emoji/shortcodes';
+import { MarkdownMediaProvider, type MarkdownDocumentAssets } from './markdown/MarkdownMediaContext';
+import {
+  MarkdownImage,
+  MarkdownPicture,
+  MarkdownSource,
+  MarkdownVideo,
+  MarkdownParagraph,
+} from './markdown/MarkdownMedia';
+import {
+  MarkdownPresentationContext,
+  useMarkdownPresentation,
+  type MermaidControls,
+  type FileReferenceSource,
+} from './markdown/MarkdownPresentationContext';
+import { MarkdownLink, MarkdownInlineCode } from './markdown/MarkdownLink';
+import { MarkdownCode } from './markdown/MarkdownCode';
+import { MarkdownTable, MarkdownTableCell } from './markdown/MarkdownTable';
+import { MarkdownMermaid } from './markdown/MarkdownMermaid';
+import { MarkdownSvg } from './markdown/MarkdownSvg';
+import { MarkdownUiBlock } from './markdown/MarkdownUiBlock';
+import { MarkdownBlockquote } from './markdown/MarkdownBlockquote';
+import { createMarkdownCodePlugin } from './markdown/streamdownCode';
+import { confirmCodePaths, confirmMarkdownFile, resolveMarkdownFile } from './markdown/markdownFileReferences';
+import { getMarkdownSyntaxVars } from './markdown/markdownSyntaxVars';
+import { splitFrontmatter } from './markdown/frontmatter';
+import { MarkdownWindow, MarkdownWindowContext } from './markdown/markdownWindow';
+import { WindowedMarkdownBlock } from './markdown/WindowedMarkdownBlock';
+import { FrontmatterProperties } from './markdown/FrontmatterProperties';
+import { isBareVideoUrl, markdownMediaCopySource, markdownMediaFilename } from './markdown/markdownVideo';
+
+export type MarkdownVariant = 'assistant' | 'tool' | 'reasoning';
+
+export interface MarkdownRendererProps {
+  content: string;
+  part?: Part;
+  messageId: string;
+  isAnimated?: boolean;
+  skipFadeIn?: boolean;
+  className?: string;
+  isStreaming?: boolean;
+  variant?: MarkdownVariant;
+  onShowPopup?: (content: ToolPopupContent) => void;
+  enableFileReferences?: boolean;
+}
+
+const defaultMermaidControls: MermaidControls = {
+  download: true,
+  copy: true,
+  showPanZoomControls: true,
+};
+
+const ExportSafeImage: typeof MarkdownImage = (props) => {
+  const { purpose } = useMarkdownPresentation();
+  if (!purpose) return <MarkdownImage {...props} />;
+  const source = props['data-tr-media-source'] ?? (typeof props.src === 'string' ? props.src : '');
+  return (
+    <span data-tr-media-source={markdownMediaCopySource(source) || undefined} data-tr-media-label="true">
+      {props.alt || markdownMediaFilename(source)}
+    </span>
+  );
+};
+
+const ExportSafeVideo: typeof MarkdownVideo = (props) => {
+  const { purpose } = useMarkdownPresentation();
+  if (!purpose) return <MarkdownVideo {...props} />;
+  const source = props['data-tr-media-source'] ?? props.src ?? '';
+  return (
+    <span data-tr-media-source={markdownMediaCopySource(source) || undefined} data-tr-media-label="true">
+      {props.title || markdownMediaFilename(source)}
+    </span>
+  );
+};
+
+const ExportSafeSource: typeof MarkdownSource = (props) => {
+  const { purpose } = useMarkdownPresentation();
+  return purpose ? null : <MarkdownSource {...props} />;
+};
+
+const MarkdownBodyParagraph: typeof MarkdownParagraph = (props) => {
+  const { purpose } = useMarkdownPresentation();
+  if (purpose) {
+    const children = props.node?.children.filter((child) => child.type !== 'text' || child.value.trim());
+    const only = children?.length === 1 ? children[0] : undefined;
+    if (only?.type === 'element' && only.tagName === 'a') {
+      const href = only.properties.href;
+      const label = only.children.length === 1 && only.children[0].type === 'text'
+        ? only.children[0].value
+        : '';
+      if (typeof href === 'string' && href === label && isBareVideoUrl(href)) {
+        return (
+          <p>
+            <span data-tr-media-source={markdownMediaCopySource(href) || undefined} data-tr-media-label="true">
+              {markdownMediaFilename(href)}
+            </span>
+          </p>
+        );
+      }
+    }
+    return <defaultComponents.p {...props} />;
+  }
+
+  const blockCode = props.node?.children.some((child) => child.type === 'element' && child.tagName === 'code');
+  if (blockCode) return <defaultComponents.p {...props} />;
+  return <MarkdownParagraph {...props} />;
+};
+
+const components: Components = {
+  a: MarkdownLink,
+  inlineCode: MarkdownInlineCode,
+  code: MarkdownCode,
+  table: MarkdownTable,
+  td: MarkdownTableCell,
+  th: MarkdownTableCell,
+  img: ExportSafeImage,
+  picture: MarkdownPicture,
+  source: ExportSafeSource,
+  video: ExportSafeVideo,
+  p: MarkdownBodyParagraph,
+  strong: ({ node: _node, ...props }) => <strong {...props} />,
+  li: ({ node: _node, ...props }) => <li dir="auto" {...props} />,
+  blockquote: MarkdownBlockquote,
+  summary: ({ node: _node, children, ...props }) => (
+    <summary {...props}>
+      <span data-tr-disclosure-icon="" aria-hidden="true"><Icon name="arrow-right-s" className="size-3.5" /></span>
+      <span>{children}</span>
+    </summary>
+  ),
+};
+const renderers = [
+  { language: 'mermaid', component: MarkdownMermaid },
+  { language: 'svg', component: MarkdownSvg },
+  { language: 'openui-lang', component: MarkdownUiBlock },
+];
+const linkSafety = { enabled: false };
+const remend: StreamdownProps['remend'] = { linkMode: 'text-only', singleTilde: false };
+const wholeDocument = (markdown: string) => [markdown];
+type BlockArrival = { active: boolean; firstNewIndex: number };
+const BlockArrivalContext = React.createContext<React.RefObject<BlockArrival>>({ current: { active: false, firstNewIndex: 0 } });
+type ArrivalStyle = React.CSSProperties & { '--tr-md-enter-delay': string };
+const arrivalDelayStyle = (delay: number): ArrivalStyle => ({ '--tr-md-enter-delay': `${delay}ms` });
+
+const MarkdownArrivalBlock = React.memo(function MarkdownArrivalBlock(props: BlockProps) {
+  const arrivalRef = React.useContext(BlockArrivalContext);
+  const [delay] = React.useState(() => {
+    const arrival = arrivalRef.current;
+    return arrival.active && props.index > 0 && props.index >= arrival.firstNewIndex
+      ? Math.min(props.index - arrival.firstNewIndex, 4) * 55
+      : null;
+  });
+  if (isInvisibleText(props.content)) return null;
+  return (
+    <div
+      data-tr-markdown-block=""
+      className={delay === null ? undefined : 'tr-md-block-enter'}
+      style={delay ? arrivalDelayStyle(delay) : undefined}
+    >
+      <Block {...props} />
+    </div>
+  );
+});
+
+class MarkdownErrorBoundary extends React.Component<
+  { content: string; children: React.ReactNode },
+  { failed: boolean; source: string }
+> {
+  state = { failed: false, source: this.props.content };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  static getDerivedStateFromProps(props: { content: string }, state: { source: string }) {
+    return props.content !== state.source ? { source: props.content, failed: false } : null;
+  }
+  render() {
+    if (this.state.failed) {
+      return <div className="whitespace-pre-wrap">{this.props.content}</div>;
+    }
+    return this.props.children;
+  }
+}
+
+function selectedCopyPayload(element: HTMLElement): { text: string; html: string | null } | null {
+  const selection = element.ownerDocument.getSelection();
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
+
+  const range = selection.getRangeAt(0);
+  if (!element.contains(range.startContainer)) return null;
+
+  const containingCode = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest('pre code');
+  const code = containingCode(range.startContainer);
+  const codeOnly = code && code === containingCode(range.endContainer);
+  if (codeOnly) {
+    const full = element.ownerDocument.createRange();
+    full.selectNodeContents(code);
+    const source = code.closest('[data-tr-code-source]')?.getAttribute('data-tr-code-source');
+    if (
+      source !== null && source !== undefined
+      && range.compareBoundaryPoints(Range.START_TO_START, full) <= 0
+      && range.compareBoundaryPoints(Range.END_TO_END, full) >= 0
+    ) {
+      return { text: source, html: null };
+    }
+  }
+
+  const format = codeOnly || useUIStore.getState().copyMessagesAsPlainText ? 'plain' : 'markdown';
+  const text = getMarkdownSelectionText(range, format);
+  if (text === null) return null;
+  if (codeOnly) return { text, html: null };
+
+  const holder = element.ownerDocument.createElement('div');
+  holder.appendChild(cloneSelectionContent(range));
+  normalizeMarkdownCopyContent(holder);
+  return { text, html: holder.innerHTML };
+}
+
+export interface MarkdownContentProps {
+  content: string;
+  variant?: MarkdownVariant;
+  className?: string;
+  mode?: 'streaming' | 'static';
+  mediaMode?: 'assistant' | 'local';
+  isStreaming?: boolean;
+  allowRawHtml?: boolean;
+  singleTilde?: boolean;
+  directory?: string;
+  settled?: boolean;
+  sessionId?: string;
+  messageId?: string;
+  enableFileReferences?: boolean;
+  disableLinkSafety?: boolean;
+  tableWidthScope?: string;
+  loopbackPreview?: boolean;
+  documentAssets?: MarkdownDocumentAssets;
+  onShowPopup?: (content: ToolPopupContent) => void;
+  mermaidControls?: MermaidControls;
+  purpose?: 'copy' | 'image';
+  theme?: Theme;
+  preparedHighlights?: ReadonlyMap<string, ReadonlyMap<string, HighlightResult>>;
+  onExportCode?: (source: string, language: string) => void;
+  emojiShortcodes?: EmojiShortcodes | null;
+  windowed?: boolean;
+  svgFences?: boolean;
+  literalText?: boolean;
+}
+
+export function MarkdownContent({
+  content,
+  variant = 'assistant',
+  className,
+  mode = 'static',
+  mediaMode = 'local',
+  isStreaming = false,
+  allowRawHtml = false,
+  singleTilde = true,
+  directory = '',
+  settled = !isStreaming,
+  sessionId,
+  messageId,
+  enableFileReferences = true,
+  disableLinkSafety,
+  tableWidthScope,
+  loopbackPreview = false,
+  documentAssets,
+  onShowPopup,
+  mermaidControls = defaultMermaidControls,
+  purpose,
+  theme: exportTheme,
+  preparedHighlights,
+  onExportCode,
+  emojiShortcodes,
+  windowed = false,
+  svgFences = false,
+  literalText = false,
+}: MarkdownContentProps) {
+  const themeSystem = useOptionalThemeSystem();
+  const theme = exportTheme ?? themeSystem?.currentTheme ?? getDefaultTheme(
+    typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches,
+  );
+  const runtimeKey = React.useSyncExternalStore(subscribeRuntimeEndpointChanged, getRuntimeKey, getRuntimeKey);
+  const container = React.useRef<HTMLDivElement>(null);
+  const committedBlockCount = React.useRef<number | null>(null);
+  const arrivalActive = mode === 'streaming' && isStreaming && !purpose && committedBlockCount.current !== null;
+  const firstNewIndex = committedBlockCount.current ?? 0;
+  const syntaxVars = React.useMemo(() => getMarkdownSyntaxVars(theme), [theme]);
+  const arrival = React.useRef<BlockArrival>({ active: false, firstNewIndex: 0 });
+  arrival.current = { active: arrivalActive, firstNewIndex };
+
+  React.useLayoutEffect(() => {
+    const nativeRoot = container.current?.firstElementChild;
+    committedBlockCount.current = nativeRoot?.childElementCount ?? 0;
+  }, [content]);
+
+  const blockWindow = React.useMemo(() => (windowed ? new MarkdownWindow() : null), [windowed]);
+  React.useLayoutEffect(() => {
+    const element = container.current;
+    if (!blockWindow || !element) return;
+    blockWindow.attach(element);
+    return () => blockWindow.detach();
+  }, [blockWindow]);
+  React.useLayoutEffect(() => {
+    blockWindow?.update();
+  }, [blockWindow, content]);
+
+  React.useEffect(() => {
+    const element = container.current;
+    if (!element || purpose) return;
+
+    const copy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || !event.clipboardData) return;
+      const payload = selectedCopyPayload(element);
+      if (!payload) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.clipboardData.setData('text/plain', payload.text);
+      if (payload.html) event.clipboardData.setData('text/html', payload.html);
+    };
+
+    const menuCopy = (event: Event) => {
+      if (event.defaultPrevented) return;
+      const payload = selectedCopyPayload(element);
+      if (!payload) return;
+      event.preventDefault();
+      if (!payload.html) {
+        void copyTextToClipboard(payload.text);
+        return;
+      }
+      const options = useUIStore.getState().copyMessagesAsPlainText ? { plainText: payload.text } : {};
+      void copyMarkdownToClipboard(payload.text, payload.html, options);
+    };
+
+    element.ownerDocument.addEventListener('copy', copy, true);
+    element.ownerDocument.defaultView?.addEventListener('pialo:copy', menuCopy);
+    return () => {
+      element.ownerDocument.removeEventListener('copy', copy, true);
+      element.ownerDocument.defaultView?.removeEventListener('pialo:copy', menuCopy);
+    };
+  }, [purpose]);
+
+  const fileNavigation = enableFileReferences && settled && !purpose;
+  const fileReferences = fileNavigation && !isMobileSurfaceRuntime();
+  const confirmFile = React.useMemo(() => {
+    const results = new Map<string, Promise<string | null>>();
+    return (source: string, inputKind: FileReferenceSource = 'path'): Promise<string | null> => {
+      if (!fileReferences || !resolveMarkdownFile(source, directory, 'probe', inputKind) || getRuntimeKey() !== runtimeKey) {
+        return Promise.resolve(null);
+      }
+      const key = `${inputKind}:${source}`;
+      const existing = results.get(key);
+      if (existing) return existing;
+      if (results.size >= 80) return Promise.resolve(null);
+
+      const request = confirmMarkdownFile(source, directory, inputKind).then(
+        (path) => getRuntimeKey() === runtimeKey ? path : null,
+      );
+      results.set(key, request);
+      return request;
+    };
+  }, [fileReferences, directory, runtimeKey]);
+
+  const code = React.useMemo(() => {
+    const resolvePaths = fileReferences && directory
+      ? (source: string) => confirmCodePaths(source, directory, 80, confirmFile)
+      : undefined;
+    return createMarkdownCodePlugin({ purpose, prepared: preparedHighlights, resolvePaths });
+  }, [purpose, preparedHighlights, fileReferences, directory, confirmFile]);
+  const plugins = React.useMemo(() => ({ code, math: markdownMath, cjk: getMarkdownCjk(singleTilde), renderers }), [code, singleTilde]);
+  const processing = React.useMemo(() => {
+    const base = getMarkdownProcessingOptions(allowRawHtml, singleTilde);
+    const extra: Pluggable[] = [];
+    if (emojiShortcodes) extra.push([remarkEmojiShortcodes, emojiShortcodes]);
+    if (literalText) extra.push(remarkLiteralText);
+    if (extra.length === 0) return base;
+    return { ...base, remarkPlugins: [...(base.remarkPlugins ?? []), ...extra] };
+  }, [allowRawHtml, emojiShortcodes, literalText, singleTilde]);
+  const presentation = React.useMemo(() => ({
+    directory,
+    fileReferences,
+    fileNavigation,
+    loopbackPreview,
+    settled,
+    purpose,
+    svgFences: svgFences && !purpose,
+    settledReply: !purpose && settled && sessionId && messageId ? { sessionId, messageId } : null,
+    uiBlocks: variant === 'assistant' && !purpose,
+    disableLinkSafety,
+    tableWidthScope,
+    theme,
+    mermaidControls,
+    onShowPopup,
+    onExportCode,
+    preparedHighlights,
+    confirmFile,
+    code,
+  }), [
+    directory, fileReferences, fileNavigation, loopbackPreview, settled, purpose, svgFences, disableLinkSafety, tableWidthScope, theme,
+    mermaidControls, onShowPopup, onExportCode, preparedHighlights, confirmFile, code,
+  ]);
+
+  let body = (
+    <Streamdown
+      {...processing}
+      data-tr-streamdown=""
+      components={components}
+      plugins={plugins}
+      mode={windowed ? 'streaming' : mode}
+      isAnimating={isStreaming}
+      BlockComponent={windowed ? WindowedMarkdownBlock : MarkdownArrivalBlock}
+      parseMarkdownIntoBlocksFn={mode === 'static' && !windowed ? wholeDocument : undefined}
+      parseIncompleteMarkdown={isStreaming}
+      normalizeHtmlIndentation={false}
+      animated={false}
+      codeBlockMaxHeight={0}
+      tableMaxHeight={0}
+      lineNumbers
+      controls={false}
+      linkSafety={linkSafety}
+      remend={remend}
+      data-tr-html-mode={allowRawHtml ? 'sanitize' : 'text'}
+      data-tr-export-highlighted={preparedHighlights ? 'ready' : undefined}
+      data-tr-directory={directory}
+      data-tr-runtime={runtimeKey}
+      data-tr-file-references={fileReferences ? 'enabled' : 'disabled'}
+      className="min-w-0 space-y-0"
+    >
+      {content}
+    </Streamdown>
+  );
+
+  if (!purpose) {
+    body = (
+      <MarkdownMediaProvider
+        content={content}
+        mode={documentAssets || allowRawHtml ? 'document' : mediaMode}
+        directory={directory}
+        settled={settled}
+        sessionId={sessionId}
+        messageId={messageId}
+        documentAssets={documentAssets}
+        onShowPopup={onShowPopup}
+      >
+        {body}
+      </MarkdownMediaProvider>
+    );
+  }
+
+  return (
+    <div
+      ref={container}
+      data-markdown-content=""
+      data-markdown-html={allowRawHtml ? '' : undefined}
+      className={cn(
+        'markdown-content break-words w-full min-w-0',
+        {
+          'markdown-tool': variant === 'tool',
+          'markdown-reasoning': variant === 'reasoning',
+          'leading-relaxed': variant === 'assistant',
+        },
+        className,
+      )}
+      style={syntaxVars}
+    >
+      <MarkdownPresentationContext.Provider value={presentation}>
+        <BlockArrivalContext.Provider value={arrival}>
+          <MarkdownWindowContext.Provider value={blockWindow}>
+            <MarkdownErrorBoundary content={content}>{body}</MarkdownErrorBoundary>
+          </MarkdownWindowContext.Provider>
+        </BlockArrivalContext.Provider>
+      </MarkdownPresentationContext.Provider>
+    </div>
+  );
+}
+
+export const MarkdownRenderer = React.memo(function MarkdownRenderer({
+  content,
+  part,
+  messageId,
+  isAnimated = true,
+  skipFadeIn = false,
+  className,
+  isStreaming = false,
+  variant = 'assistant',
+  onShowPopup,
+  enableFileReferences = true,
+}: MarkdownRendererProps) {
+  const directory = useEffectiveDirectory() ?? '';
+  const settledPart = part && (part.type === 'text' || part.type === 'reasoning') && part.time?.end !== undefined
+    ? part
+    : undefined;
+  const identity = `${messageId}:${part?.id ?? ''}`;
+  const initialMode: 'streaming' | 'static' = isStreaming || (part && !settledPart) ? 'streaming' : 'static';
+  const [renderMode, setRenderMode] = React.useState({ identity, mode: initialMode });
+  const mode = renderMode.identity === identity ? renderMode.mode : initialMode;
+  if (renderMode.identity !== identity) {
+    setRenderMode({ identity, mode: initialMode });
+  }
+  const body = (
+    <MarkdownContent
+      key={identity}
+      content={content}
+      singleTilde={false}
+      mode={mode}
+      mediaMode={variant === 'assistant' ? 'assistant' : 'local'}
+      isStreaming={isStreaming}
+      variant={variant}
+      className={className}
+      directory={directory}
+      settled={!isStreaming}
+      sessionId={settledPart?.sessionID}
+      messageId={messageId}
+      onShowPopup={onShowPopup}
+      enableFileReferences={enableFileReferences}
+      loopbackPreview
+    />
+  );
+
+  if (!isAnimated) return body;
+  return (
+    <FadeInOnReveal key={part?.id ?? messageId} skipAnimation={skipFadeIn}>
+      {body}
+    </FadeInOnReveal>
+  );
+});
+
+export interface SimpleMarkdownRendererProps extends Omit<
+  MarkdownContentProps,
+  'directory' | 'mode' | 'mediaMode' | 'isStreaming' | 'settled' | 'purpose' | 'preparedHighlights' | 'onExportCode'
+> {
+  frontmatter?: 'hide' | 'properties';
+  directory?: string | null;
+}
+
+export const SimpleMarkdownRenderer = React.memo(function SimpleMarkdownRenderer({
+  content,
+  frontmatter,
+  directory: ownDirectory,
+  ...props
+}: SimpleMarkdownRendererProps) {
+  const effectiveDirectory = useEffectiveDirectory();
+  const directory = ownDirectory || effectiveDirectory || '';
+  const parsed = React.useMemo(
+    () => frontmatter ? splitFrontmatter(content) : { frontmatter: null, body: content },
+    [content, frontmatter],
+  );
+  return (
+    <>
+      {frontmatter === 'properties' && parsed.frontmatter && (
+        <FrontmatterProperties frontmatter={parsed.frontmatter} />
+      )}
+      <MarkdownContent {...props} content={parsed.body} directory={directory} mode="static" settled />
+    </>
+  );
+});

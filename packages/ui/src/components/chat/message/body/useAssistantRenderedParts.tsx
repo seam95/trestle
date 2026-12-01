@@ -1,0 +1,222 @@
+import React from 'react';
+import type { Part, ToolPart as ToolPartType } from '@/lib/pi/model';
+import type { StreamPhase, ToolPopupContent } from '../types';
+import type { TurnGroupingContext } from '../../lib/turns/types';
+import ToolPart from '../parts/ToolPart';
+import AssistantTextPart from '../parts/AssistantTextPart';
+import ReasoningPart from '../parts/ReasoningPart';
+import { isInvisibleText } from '@/lib/invisibleText';
+import { FadeInOnReveal } from '../FadeInOnReveal';
+import { SessionNoticeBlock } from '../SessionNoticeBlock';
+import { readSessionNoticePart } from '@/lib/chat/session-notices';
+import { isExpandableTool } from '../parts/toolRenderUtils';
+import { FoldedActivityDivider } from '../../components/FoldedActivityDivider';
+import { isToolRowShown } from '../../lib/turns/activityRows';
+import { isReplyOnlyVisiblePart } from '../../lib/turns/replyOnlyParts';
+import { foldedDividerKey } from '../../lib/turns/foldedReplyDividers';
+import { MessageFoldedDividersContext } from '../messageFoldedDividersContext';
+import { MessageSliceContext } from '../messageSliceContext';
+import { MessageSelectionMark } from '../../messageSelection/MessageSelectionMark';
+
+export const useAssistantRenderedParts = ({
+    messageId,
+    sessionId,
+    visibleParts,
+    messageTextContentRef,
+    answerSelectionKey,
+    effectiveStreamPhase,
+    hasStopFinish,
+    isLastAssistantInTurn,
+    turnGroupingContext,
+    showReasoningTraces,
+    expandedTools,
+    onToggleTool,
+    onShowPopup,
+    isMobile,
+    alwaysShowMessageActions,
+    replyOnly,
+}: {
+    messageId: string;
+    sessionId: string | undefined;
+    visibleParts: Part[];
+    messageTextContentRef: React.RefObject<HTMLDivElement | null>;
+    answerSelectionKey: string | null;
+    effectiveStreamPhase: StreamPhase;
+    hasStopFinish: boolean;
+    isLastAssistantInTurn: boolean;
+    turnGroupingContext: TurnGroupingContext | undefined;
+    showReasoningTraces: boolean;
+    expandedTools: Set<string>;
+    onToggleTool: (toolId: string) => void;
+    onShowPopup: (content: ToolPopupContent) => void;
+    isMobile: boolean;
+    alwaysShowMessageActions: boolean;
+    replyOnly: boolean;
+}) => {
+    const slice = React.useContext(MessageSliceContext);
+    const foldedDividersContext = React.useContext(MessageFoldedDividersContext);
+
+    return React.useMemo(() => {
+        const rendered: React.ReactNode[] = [];
+
+        const pushFoldedDivider = (partId: string): boolean => {
+            const group = foldedDividersContext?.dividers.get(foldedDividerKey(messageId, partId));
+            if (!group) return false;
+            rendered.push(
+                <FoldedActivityDivider
+                    key={`folded-activity-divider-${messageId}-${partId}-${foldedDividersContext?.turnOpen}`}
+                    group={group}
+                />
+            );
+            return true;
+        };
+
+        let sliceStarted = !slice?.from;
+        const firstTextPartId = visibleParts.find((candidate) => candidate.type === 'text')?.id;
+        let i = 0;
+        while (i < visibleParts.length) {
+            const part = visibleParts[i];
+            if (!sliceStarted) {
+                sliceStarted = part.id === slice?.from?.partId;
+                if (!sliceStarted) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if (slice?.to && (slice.to.offset === 0 ? part.id === slice.to.partId : visibleParts[i - 1]?.id === slice.to.partId)) break;
+            if (replyOnly && !isReplyOnlyVisiblePart(part)) {
+                i += 1;
+                continue;
+            }
+
+            if (part.type === 'text') {
+                const textStart = slice?.from?.partId === part.id ? slice.from.offset : 0;
+                const textEnd = slice?.to?.partId === part.id && slice.to.offset > 0 ? slice.to.offset : undefined;
+                if (textStart === 0) pushFoldedDivider(part.id);
+                rendered.push(
+                    <div
+                        key={`assistant-text-${messageId}-${i}`}
+                        ref={messageTextContentRef}
+                        data-message-text-export-source="true"
+                        data-message-select-unit={answerSelectionKey ?? undefined}
+                    >
+                        <MessageSelectionMark
+                            sessionId={sessionId}
+                            unitKey={answerSelectionKey}
+                            kind="answer"
+                            showCheckbox={Boolean(turnGroupingContext?.opensAnswerText) && part.id === firstTextPartId && textStart === 0}
+                        />
+                        <AssistantTextPart
+                            part={part}
+                            sessionId={sessionId}
+                            messageId={messageId}
+                            streamPhase={effectiveStreamPhase}
+                            onShowPopup={onShowPopup}
+                            range={textStart > 0 || textEnd !== undefined ? { start: textStart, end: textEnd } : undefined}
+                        />
+                    </div>
+                );
+                i++;
+                continue;
+            }
+
+            if (part.type === 'reasoning') {
+                const reasoningEnded = part.time?.end !== undefined
+                    || (effectiveStreamPhase !== 'streaming' && effectiveStreamPhase !== 'cooldown');
+                if (showReasoningTraces && !(reasoningEnded && isInvisibleText(part.text))) {
+                    rendered.push(
+                        <ReasoningPart
+                            key={`reasoning-${part.id}`}
+                            part={part}
+                            messageId={messageId}
+                            streamPhase={effectiveStreamPhase}
+                        />
+                    );
+                }
+                i++;
+                continue;
+            }
+
+            if (part.type === 'tool') {
+                const toolPart = part as ToolPartType;
+                const toolName = toolPart.tool?.toLowerCase() ?? '';
+
+                const notice = readSessionNoticePart(toolPart);
+                if (notice) {
+                    pushFoldedDivider(toolPart.id);
+                    rendered.push(
+                        <FadeInOnReveal key={`notice-${toolPart.id}`}>
+                            <SessionNoticeBlock notice={notice} blockId={toolPart.id} />
+                        </FadeInOnReveal>
+                    );
+                    i++;
+                    continue;
+                }
+
+                if (!isToolRowShown(toolPart)) {
+                    i++;
+                    continue;
+                }
+
+                pushFoldedDivider(toolPart.id);
+
+                if (isExpandableTool(toolName)) {
+                    rendered.push(
+                        <FadeInOnReveal key={`tool-${toolPart.id}`}>
+                            <ToolPart
+                                part={toolPart}
+                                isExpanded={expandedTools.has(toolPart.id)}
+                                onToggle={onToggleTool}
+                                isMobile={isMobile}
+                                alwaysShowActions={alwaysShowMessageActions}
+                                onShowPopup={onShowPopup}
+                                animateTailText={false}
+                            />
+                        </FadeInOnReveal>
+                    );
+                    i++;
+                    continue;
+                }
+
+                rendered.push(
+                    <FadeInOnReveal key={`tool-${toolPart.id}`}>
+                        <ToolPart
+                            part={toolPart}
+                            isExpanded={expandedTools.has(toolPart.id)}
+                            onToggle={onToggleTool}
+                            isMobile={isMobile}
+                            alwaysShowActions={alwaysShowMessageActions}
+                            onShowPopup={onShowPopup}
+                            animateTailText={false}
+                        />
+                    </FadeInOnReveal>
+                );
+                i++;
+                continue;
+            }
+
+            i++;
+        }
+
+        return rendered;
+    }, [
+        alwaysShowMessageActions,
+        expandedTools,
+        foldedDividersContext,
+        isMobile,
+        isLastAssistantInTurn,
+        hasStopFinish,
+        messageId,
+        messageTextContentRef,
+        sessionId,
+        onShowPopup,
+        onToggleTool,
+        effectiveStreamPhase,
+        showReasoningTraces,
+        replyOnly,
+        slice,
+        turnGroupingContext,
+        visibleParts,
+        answerSelectionKey,
+    ]);
+};

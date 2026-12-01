@@ -1,0 +1,2215 @@
+
+import type { ContextPartMetadata } from "@/lib/messages/contextParts"
+import { readEffortRevision, rememberEffort } from "@/lib/modelEfforts"
+import { create } from "zustand"
+import { type Metadata, type Part, type Session, type TextPart } from "@/lib/pi/model"
+import type { AttachedFile, SessionWorktreeAttachment } from "@/stores/types/sessionTypes"
+import { permissionModeForNewSession, type PermissionMode } from "@/stores/utils/permissionAutoAccept"
+import type { WorktreeMetadata } from "@/types/worktree"
+import { piClient, type SkillMentions } from "@/lib/pi/client"
+import { buildSkillMentionInstruction } from "@/lib/skillMentionInstruction"
+import { runtimeFetch } from "@/lib/runtime-fetch"
+import { useConfigStore } from "@/stores/useConfigStore"
+import { useProjectsStore } from "@/stores/useProjectsStore"
+import { useSessionDisplayStore } from "@/stores/useSessionDisplayStore"
+import { syncSessionKnowledge } from "@/lib/sessionKnowledgeApi"
+import { fetchResponseStyleInstruction } from "@/lib/responseStyle"
+import { filesForModel } from "./text-model-images"
+import { promptFileInput, type PromptFileInput } from "./session-prompt-parts"
+import { useGlobalSessionsStore, resolveGlobalSessionDirectory } from "@/stores/useGlobalSessionsStore"
+import { isDirectoryUnknown, useDirectoryStore } from "@/stores/useDirectoryStore"
+import { useSessionFoldersStore } from "@/stores/useSessionFoldersStore"
+import { useSessionTabsStore } from "@/stores/useSessionTabsStore"
+import { selectCommandsForDirectory, selectAvailableSkillsForDirectory } from "@/stores/piCatalog"
+import { getDeferredSafeStorage } from "@/stores/utils/safeStorage"
+import { markPendingUserSendAnimation } from "@/lib/userSendAnimation"
+import { prepareUserMessageResume } from "./user-message-resume"
+import { normalizePath } from "@/lib/pathNormalization"
+import { descendingId } from "@/lib/chat/ids"
+import { CHAT_DRAFT_PROJECT_ID, captureChatDirectoryCleanup as captureChatCleanup, createChatDirectory, deleteChatDirectory, getChatsRoot, getChatsRootFromDirectory, isChatDirectoryPath, resolveChatsRootDirectory, warmChatsRootDirectory } from "@/lib/chatDirectories"
+import { composeForkSessionMessage } from "@/lib/messages/executionMeta"
+import { findLatestUserModelChoice } from "@/lib/messages/userModelChoice"
+import { waitForPendingDraftWorktreeRequest } from "@/lib/worktrees/pendingDraftWorktree"
+import { waitForWorktreeBootstrap } from "@/lib/worktrees/worktreeBootstrap"
+import { getWorktreeSetupWaitEnabled } from "@/lib/pialoConfig"
+import { resolveCreatedWorktreeStartDirectory, resolveStartDirectory, resolveWorktreeStartDirectory } from "@/lib/worktrees/worktreeStartDirectory"
+import { resolveProjectForSessionDirectory } from "@/lib/projectResolution"
+import { admitSession, isSessionAdmitted, withAdmittedLineage } from "./session-admission"
+import { isSessionDirectoryAdmitted } from "./session-admission-rule"
+import {
+  getSyncSessions,
+  getAllSyncSessions,
+  getSyncMessages,
+  getSyncParts,
+  getDirectoryState,
+  getSyncSessionDirectory,
+} from "./sync-refs"
+import {
+  resolveSessionDirectoryFromSources,
+  type SessionDirectoryResolution,
+  type SessionDirectorySources,
+} from "./session-directory-resolution"
+import { resolveCheckedSendSelection } from "./session-selection"
+
+import { markSessionViewed } from "./notification-store"
+import { releaseKeptUnreadMarks } from "./session-unread"
+import { setActiveSession } from "./sync-context"
+import {
+  adoptSessionMove,
+  createSession as createSessionAction,
+  markSessionStatus,
+  openPendingSessionTranscript,
+  type SessionCreateSelection,
+  deleteSession as deleteSessionAction,
+  deleteSessions as deleteSessionsAction,
+  archiveSession as archiveSessionAction,
+  archiveSessions as archiveSessionsAction,
+  unarchiveSession as unarchiveSessionAction,
+  unarchiveSessions as unarchiveSessionsAction,
+  updateSessionTitle as updateSessionTitleAction,
+  optimisticSend,
+  commitStagedRevert,
+  commitSessionRevert,
+  waitForPendingRevert,
+  refetchSessionMessages,
+  revertToMessage as revertToMessageAction,
+  forkAfterMessage as forkAfterMessageAction,
+  fetchMessagesForSession,
+  type ArchiveSessionsOptions,
+  type DeleteSessionOptions,
+  type DeleteSessionsOptions,
+  type UnarchiveSessionsOptions,
+} from "./session-actions"
+import { useInputStore, type SyntheticContextPart } from "./input-store"
+import { trackPreparedChatFolder } from "@/lib/unconfirmedSends"
+import type { SendMessageOptions } from "./send-message-options"
+export type { SendMessageOptions, SentMessage } from "./send-message-options"
+import { useUIStore } from "@/stores/useUIStore"
+import { useSelectionStore } from "./selection-store"
+import { getViewportSessionMemory, useViewportStore, viewportSessionKey } from "./viewport-store"
+import { useSessionWorktreeStore } from "./session-worktree-store"
+import { getAttachedSessionDirectory } from "./session-worktree-contract"
+import { captureRuntimeInstance, getRuntimeKey, isTransientRuntimeKey } from "@/lib/runtime-switch"
+import { clearLastActiveSession, persistLastActiveSession, readLastActiveSession } from "./last-session-cache"
+import { createSessionDraftId, useSessionDraftsStore } from "@/stores/useSessionDraftsStore"
+import { persistWorktreeTopology, readPersistedWorktreeTopology } from "./worktree-topology-cache"
+import { rememberRuntimeLiveStatus } from "./runtime-live-memory"
+import {
+  createInputHistoryIdentity,
+  useInputHistoryStore,
+} from '@/stores/useInputHistoryStore'
+
+export async function routeMessage(params: {
+  runtimeKey?: string
+  sessionId: string
+  directory?: string | null
+  content: string
+  providerID: string
+  modelID: string
+  variant?: string | null
+  inputMode?: "normal" | "shell"
+  files?: PromptFileInput[]
+  additionalParts?: Array<{ text: string; modelText?: string; synthetic?: boolean; metadata?: ContextPartMetadata; files?: PromptFileInput[] }>
+  appendSubmissions?: () => void
+  delivery?: SendMessageOptions['delivery']
+  expectedLeafId?: string | null
+  skills?: SkillMentions
+  metadata?: Metadata
+  displayText?: string
+  ready?: Promise<void>
+  beforeSend?: () => void
+  onMessageMinted?: (messageId: string) => void
+  markBusy?: boolean
+}): Promise<'command' | 'prompt' | 'shell'> {
+  const assertRuntimeCurrent = () => {
+    if (params.runtimeKey !== undefined && params.runtimeKey !== getRuntimeKey()) {
+      throw new Error("Message was not sent because the runtime changed.")
+    }
+  }
+  assertRuntimeCurrent()
+  const requestDirectory = params.directory ?? undefined
+  const sendDirectory = () => getAuthoritativeSessionDirectory(params.sessionId) ?? requestDirectory
+  const sendSelection = () => resolveCheckedSendSelection(params.sessionId, sendDirectory(), {
+    providerID: params.providerID,
+    modelID: params.modelID,
+    variant: params.variant,
+  })
+  const contextItems = (params.additionalParts ?? [])
+    .filter((part) => part.metadata || (part.modelText ?? part.text).trim().length > 0)
+    .map(({ text, modelText, metadata }) => ({ text, modelText, metadata }))
+  const skillInstructionContext = (): Array<{ text: string }> => {
+    const text = params.skills?.names.length ? params.skills.instructionFor(params.skills.names) : null
+    return text ? [{ text }] : []
+  }
+  if (params.inputMode === "shell") {
+    await params.ready
+    assertRuntimeCurrent()
+    params.beforeSend?.()
+    await commitStagedRevert(params.sessionId, sendDirectory())
+    await piClient.shellSession({
+      runtimeKey: params.runtimeKey,
+      sessionId: params.sessionId,
+      directory: sendDirectory(),
+      command: params.content,
+    })
+    return 'shell'
+  }
+
+  const sendFiles = await filesForModel(params, [...(params.files ?? []), ...(params.additionalParts ?? []).flatMap((part) => part.files ?? [])], requestDirectory)
+
+  let skills = params.skills
+  if (params.content.startsWith("/")) {
+    const [head, ...tail] = params.content.split(" ")
+    const cmdName = head.slice(1)
+
+    let matchedCommand = selectCommandsForDirectory().find((c) => c.name === cmdName)
+    const matchedSkill = selectAvailableSkillsForDirectory().find((s) => s.name === cmdName)
+
+    if (!matchedCommand && !matchedSkill) {
+      const liveCommands = await piClient.listCommands(requestDirectory)
+      matchedCommand = liveCommands.find((c) => c.name === cmdName)
+    }
+
+    if (matchedCommand) {
+      await params.ready
+      assertRuntimeCurrent()
+      await waitForPendingRevert(params.sessionId, sendDirectory())
+      assertRuntimeCurrent()
+      params.appendSubmissions?.()
+      const commandContext = [
+        ...contextItems,
+        ...skillInstructionContext(),
+      ]
+      const selection = await sendSelection()
+      const revertStaged = getSyncSessions(sendDirectory()).some((session) => session.id === params.sessionId && session.revert)
+      await piClient.sendCommand({
+        runtimeKey: params.runtimeKey,
+        id: params.sessionId,
+        model: selection.model,
+        command: cmdName,
+        arguments: tail.join(" "),
+        files: sendFiles,
+        context: commandContext.length > 0 ? commandContext : undefined,
+        delivery: params.delivery,
+        directory: sendDirectory(),
+        beforeSend: params.beforeSend,
+        commitRevert: revertStaged ? () => commitSessionRevert(params.sessionId, sendDirectory()) : undefined,
+        expectedLeafId: params.expectedLeafId,
+      })
+      return 'command'
+    }
+
+    if (matchedSkill) {
+      skills = {
+        names: [...new Set([matchedSkill.name, ...(params.skills?.names ?? [])])],
+        instructionFor: params.skills?.instructionFor ?? buildSkillMentionInstruction,
+      }
+    }
+  }
+
+  await optimisticSend({
+    runtimeKey: params.runtimeKey,
+    sessionId: params.sessionId,
+    content: params.content,
+    directory: requestDirectory,
+    files: sendFiles,
+    context: contextItems,
+    ready: params.ready,
+    markBusy: params.markBusy,
+    appendSubmissions: params.appendSubmissions,
+    onOptimisticInsert: params.onMessageMinted,
+    send: async (messageID, context, commitRevert) => {
+      assertRuntimeCurrent()
+      const selection = await sendSelection()
+      return piClient.sendMessage({
+        runtimeKey: params.runtimeKey,
+        id: params.sessionId,
+        providerID: params.providerID,
+        model: selection.model,
+        text: params.content,
+        files: sendFiles,
+        context: context.length > 0 ? context : undefined,
+        metadata: params.metadata,
+        displayText: params.displayText,
+        delivery: params.delivery,
+        expectedLeafId: params.expectedLeafId,
+        messageId: messageID,
+        directory: sendDirectory(),
+        skills,
+        beforeSend: params.beforeSend,
+        commitRevert,
+      }).then(() => {})
+    },
+  })
+  return 'prompt'
+}
+
+type AssistantMessageSessionExecution = {
+  providerID: string
+  modelID: string
+  variant: string
+  instructions: string
+  createWorktree?: boolean
+  runAsGoal?: boolean
+}
+
+type AssistantMessageSessionSource = {
+  sessionId: string
+  directory: string
+  text: string
+}
+
+function revertedUserMessageIndex(
+  messages: readonly { id: string }[],
+  userMessages: readonly { id: string }[],
+  revertMessageID: string,
+): number {
+  const markerIndex = messages.findIndex((message) => message.id === revertMessageID)
+  if (markerIndex < 0) return -1
+  const reverted = messages.slice(markerIndex).find((message) => userMessages.includes(message))
+  return reverted ? userMessages.indexOf(reverted) : -1
+}
+
+function notifyMessageSent(sessionId: string): void {
+  runtimeFetch(`/api/sessions/${sessionId}/message-sent`, { method: "POST" })
+    .catch(() => { /* ignore */ })
+}
+
+
+type NewSessionDraftTarget = "chat" | "project"
+
+export type NewSessionDraftState = {
+  draftId: number
+  open: boolean
+  selectedProjectId?: string | null
+  directoryOverride: string | null
+  permissionMode?: PermissionMode
+  pendingWorktreeRequestId?: string | null
+  bootstrapPendingDirectory?: string | null
+  worktreeStartDirectory?: { worktreeRoot: string; directory: string | null } | null
+  preserveDirectoryOverride?: boolean
+  parentID: string | null
+  title?: string
+  initialPrompt?: string
+  syntheticParts?: SyntheticContextPart[]
+  targetFolderId?: string
+  projectContextPins?: { notes: string[]; plans: string[] }
+  target: NewSessionDraftTarget
+  preparedChatDirectory?: string | null
+  workDraftId?: string
+}
+
+export type SetCurrentSessionOptions = {
+  transition?: "submitted-draft"
+  keepSingleProject?: boolean
+}
+
+export type SessionUIState = {
+  currentSessionId: string | null
+  currentSessionDirectory: string | null
+  currentSessionKeepsSingleProject: boolean
+  materializedDraftSessionId: string | null
+  pendingDraftSends: ReadonlyMap<string, PendingDraftSend>
+  newSessionDraft: NewSessionDraftState
+  abortPromptSessionId: string | null
+  abortPromptExpiresAt: number | null
+  error: string | null
+  worktreeMetadata: Map<string, WorktreeMetadata>
+  availableWorktrees: WorktreeMetadata[]
+  availableWorktreesByProject: Map<string, WorktreeMetadata[]>
+  worktreeDiscoveryByProject: ReadonlyMap<string, 'loading' | 'ready' | 'error'>
+  webUICreatedSessions: Set<string>
+  sessionAbortFlags: Map<string, { timestamp: number; acknowledged: boolean }>
+  abortControllers: Map<string, AbortController>
+  isLoading: boolean
+  lastLoadedDirectory: string | null
+
+  setCurrentSession: (
+    id: string | null,
+    directoryHint?: string | null,
+    options?: SetCurrentSessionOptions,
+  ) => void
+  clearMaterializedDraftSession: (sessionId: string) => void
+  prepareForRuntimeSwitch: (apiBaseUrl?: string | null) => void
+  restoreForRuntimeSwitch: (apiBaseUrl?: string | null, previousRuntimeKey?: string | null) => void
+  openNewSessionDraft: (options?: Partial<NewSessionDraftState> & { automatic?: boolean }) => void
+  prepareChatDraftDirectory: () => Promise<string | null>
+  closeNewSessionDraft: () => void
+  setNewSessionDraftTarget: (target: { projectId?: string | null; selectedProjectId?: string | null; directoryOverride?: string | null }, options?: { force?: boolean }) => void
+  setDraftPreserveDirectoryOverride: (value: boolean) => void
+  setDraftPermissionMode: (mode: PermissionMode) => void
+  setDraftProjectContextPin: (kind: "note" | "plan", id: string, pinned: boolean) => void
+  acknowledgeSessionAbort: (sessionId: string) => void
+  clearAbortPrompt: () => void
+  armAbortPrompt: (durationMs?: number, sessionId?: string) => number | null
+  clearError: () => void
+  markSessionAsPialoCreated: (sessionId: string) => void
+  isPialoCreatedSession: (sessionId: string) => boolean
+  setWorktreeMetadata: (sessionId: string, metadata: WorktreeMetadata | null, cwd?: string) => void
+  overrideNewSessionDraftTarget: (options: Record<string, unknown>) => void
+  resolvePendingDraftWorktreeTarget: (requestId: string, directory: string | null, options?: Record<string, unknown>) => void
+  setDraftBootstrapPendingDirectory: (directory: string | null) => void
+  setDraftWorktreeStartDirectory: (draftId: number, worktreeRoot: string, directory: string | null) => void
+  setPendingDraftWorktreeRequest: (requestId: string | null) => void
+  getWorktreeMetadata: (sessionId: string) => WorktreeMetadata | undefined
+
+  sendMessage: (
+    content: string,
+    providerID: string,
+    modelID: string,
+    attachments?: AttachedFile[],
+    additionalParts?: Array<{ text: string; modelText?: string; attachments?: AttachedFile[]; synthetic?: boolean; metadata?: ContextPartMetadata }>,
+    variant?: string | null,
+    inputMode?: "normal" | "shell",
+    options?: SendMessageOptions,
+  ) => Promise<void>
+
+  createSession: (
+    title?: string,
+    directoryOverride?: string | null,
+    metadata?: Metadata,
+    selection?: SessionCreateSelection,
+  ) => Promise<Session | null>
+  deleteSession: (id: string, options?: DeleteSessionOptions) => Promise<boolean>
+  deleteSessions: (ids: string[], options?: DeleteSessionsOptions) => Promise<{ deletedIds: string[]; failedIds: string[] }>
+  archiveSession: (id: string) => Promise<boolean>
+  archiveSessions: (ids: string[], options?: ArchiveSessionsOptions) => Promise<{ archivedIds: string[]; failedIds: string[] }>
+  unarchiveSession: (id: string) => Promise<boolean>
+  unarchiveSessions: (ids: string[], options?: UnarchiveSessionsOptions) => Promise<{ restoredIds: string[]; failedIds: string[] }>
+  updateSessionTitle: (sessionId: string, title: string) => Promise<void>
+  revertToMessage: (sessionId: string, messageId: string, options?: { skipRedoPush?: boolean }) => Promise<void>
+  forkAfterMessage: (sessionId: string, messageId: string, options?: { title?: string }) => Promise<void>
+  handleSlashUndo: (sessionId: string) => Promise<void>
+  handleSlashRedo: (sessionId: string) => Promise<void>
+  createSessionFromAssistantMessage: (source: AssistantMessageSessionSource, execution: AssistantMessageSessionExecution) => Promise<void>
+
+  getSessionsByDirectory: (directory: string) => Session[]
+  getDirectoryForSession: (sessionId: string) => string | null
+  getLastUserChoice: (sessionId: string) => { providerID?: string; modelID?: string; variant?: string } | null
+  debugSessionMessages: (sessionId: string) => Promise<void>
+  pollForTokenUpdates: () => void
+  setSessionDirectory: (sessionId: string, directory: string | null) => void
+  adoptAuthoritativeSessionDirectory: (sessionId?: string) => void
+}
+
+
+
+const resolveDirectoryKey = (session: Session): string | null => {
+  const sessionRecord = session as Session & {
+    directory?: string | null
+    project?: { worktree?: string | null } | null
+  }
+  return normalizePath(sessionRecord.directory ?? null)
+    ?? normalizePath(sessionRecord.project?.worktree ?? null)
+}
+
+const safeStorage = getDeferredSafeStorage()
+const DRAFT_TARGET_STORAGE_KEY = "pialo.chatInput.lastDraftTarget"
+
+type PersistedDraftTarget = {
+  projectId: string | null
+  directory: string | null
+  target: NewSessionDraftTarget | null
+}
+
+const readPersistedDraftTarget = (): PersistedDraftTarget | null => {
+  try {
+    const raw = safeStorage.getItem(DRAFT_TARGET_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { projectId?: unknown; directory?: unknown; target?: unknown }
+    return {
+      projectId: typeof parsed?.projectId === "string" ? parsed.projectId : null,
+      directory: normalizePath(typeof parsed?.directory === "string" ? parsed.directory : null),
+      target: parsed?.target === "chat" || parsed?.target === "project" ? parsed.target : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+const persistDraftTarget = (target: PersistedDraftTarget): void => {
+  try {
+    safeStorage.setItem(DRAFT_TARGET_STORAGE_KEY, JSON.stringify(target))
+  } catch { /* ignored */ }
+}
+
+const resolveDraftProjectForDirectory = resolveProjectForSessionDirectory
+
+const getAttachmentForSession = (sessionId: string | null | undefined): SessionWorktreeAttachment | undefined => {
+  if (!sessionId) return undefined
+  return useSessionWorktreeStore.getState().getAttachment(sessionId)
+}
+
+const getAuthoritativeSessionDirectory = (sessionId: string): string | null => {
+  const target = getAllSyncSessions().find((s) => s.id === sessionId)
+  const recordDirectory = target ? resolveDirectoryKey(target) : null
+  if (recordDirectory) return normalizePath(recordDirectory)
+  const globalSession = useGlobalSessionsStore.getState().entityById.get(sessionId)
+  const globalDirectory = normalizePath(globalSession?.directory)
+  if (globalDirectory) return globalDirectory
+  const owningDirectory = getSyncSessionDirectory(sessionId)
+  return owningDirectory ? normalizePath(owningDirectory) : null
+}
+
+export const getRememberedSessionDirectory = (sessionId: string): {
+  runtime: string | null
+  persisted: string | null
+} => {
+  const key = runtimeMemoryKey()
+  const runtimeMemory = runtimeSessionMemory.get(key)
+  const persisted = readLastActiveSession(key)
+  return {
+    runtime: runtimeMemory?.sessionId === sessionId ? normalizePath(runtimeMemory.directory) : null,
+    persisted: persisted?.sessionId === sessionId ? normalizePath(persisted.directory) : null,
+  }
+}
+
+let guessedSelectionSessionId: string | null = null
+let admissionNavigationRevision = 0
+export const getAdmissionNavigationRevision = (): number => admissionNavigationRevision
+
+const collectSessionDirectorySources = (
+  sessionId: string,
+  getWtMeta: (id: string) => WorktreeMetadata | undefined,
+  selected: string | null,
+): SessionDirectorySources => ({
+  authoritative: getAuthoritativeSessionDirectory(sessionId),
+  selected: sessionId === guessedSelectionSessionId ? null : normalizePath(selected),
+  attachment: getAttachedSessionDirectory(getAttachmentForSession(sessionId)),
+  worktreeMetadata: normalizePath(getWtMeta(sessionId)?.path ?? null),
+  remembered: getRememberedSessionDirectory(sessionId).runtime,
+})
+
+const reportedDirectoryConflicts = new Set<string>()
+const MAX_REPORTED_DIRECTORY_CONFLICTS = 200
+
+const reportSessionDirectoryConflict = (
+  sessionId: string,
+  resolution: SessionDirectoryResolution,
+): void => {
+  if (!resolution.conflict) return
+  const conflictKey = JSON.stringify([
+    runtimeMemoryKey(),
+    sessionId,
+    resolution.directory,
+    resolution.conflict.source,
+    resolution.conflict.directory,
+  ])
+  if (reportedDirectoryConflicts.has(conflictKey)) return
+  if (reportedDirectoryConflicts.size >= MAX_REPORTED_DIRECTORY_CONFLICTS) {
+    reportedDirectoryConflicts.clear()
+  }
+  reportedDirectoryConflicts.add(conflictKey)
+  console.warn(
+    "[session-directory] session directory sources disagree; using the higher-authority one. "
+    + "Run __pialoDebug.diagnoseSessionDirectory() for the full picture.",
+    {
+      sessionId,
+      using: resolution.source,
+      directory: resolution.directory,
+      conflictingSource: resolution.conflict.source,
+      conflictingDirectory: resolution.conflict.directory,
+    },
+  )
+}
+
+const resolveSessionDirectory = (
+  sessionId: string | null | undefined,
+  getWtMeta: (id: string) => WorktreeMetadata | undefined,
+  selected: string | null = null,
+): string | null => {
+  if (!sessionId) return null
+  const resolution = resolveSessionDirectoryFromSources(
+    collectSessionDirectorySources(sessionId, getWtMeta, selected),
+  )
+  reportSessionDirectoryConflict(sessionId, resolution)
+  return resolution.directory
+}
+
+const activateConfigForDirectory = async (
+  directory: string | null | undefined,
+  options?: { preserveManualModel?: boolean },
+): Promise<void> => {
+  await useConfigStore.getState().activateDirectory(normalizePath(directory), options)
+}
+
+const resolveDraftConfigDirectory = (
+  draft: NewSessionDraftState,
+  project: { path?: string | null } | null | undefined,
+): string | null => normalizePath(draft.directoryOverride ?? null)
+  ?? normalizePath(project?.path ?? null)
+  ?? (draft.target === "chat" ? getChatsRoot() : null)
+
+const applyDraftTargetSelectionDefaults = (
+  draft: NewSessionDraftState,
+  availableWorktreesByProject: Map<string, WorktreeMetadata[]>,
+  selectedProjectOverride?: {
+    path?: string | null
+    defaultModel?: string | null
+    defaultVariant?: string | null
+  } | null,
+  previousDraft?: NewSessionDraftState,
+): void => {
+  if (!draft.open) return
+  const projects = useProjectsStore.getState().projects
+  const selectedProject = draft.target !== "project"
+    ? null
+    : (selectedProjectOverride
+      ?? (draft.selectedProjectId
+        ? projects.find((project) => project.id === draft.selectedProjectId) ?? null
+        : resolveDraftProjectForDirectory(
+          projects,
+          availableWorktreesByProject,
+          normalizePath(draft.directoryOverride ?? null),
+        )))
+
+  const configDirectory = resolveDraftConfigDirectory(draft, selectedProject)
+
+  if (previousDraft?.open && previousDraft.draftId === draft.draftId && previousDraft.target === draft.target) {
+    const previousProject = previousDraft.target !== 'project' ? null
+      : projects.find((project) => project.id === previousDraft.selectedProjectId)
+        ?? resolveDraftProjectForDirectory(projects, availableWorktreesByProject, normalizePath(previousDraft.directoryOverride ?? null))
+    const previousConfigDirectory = resolveDraftConfigDirectory(previousDraft, previousProject)
+    if (previousConfigDirectory === configDirectory && draft.worktreeStartDirectory?.directory !== null) return
+  }
+
+  const runtimeKey = getRuntimeKey()
+  const revision = ++draftDefaultsRevision
+  const projectChanged = !previousDraft || previousDraft.target !== draft.target
+    || previousDraft.selectedProjectId !== draft.selectedProjectId
+  const applyDefaults = () => {
+    if (!projectChanged) return
+    const currentProject = selectedProject?.path
+      ? useProjectsStore.getState().projects.find((project) => normalizePath(project.path) === normalizePath(selectedProject.path))
+      : undefined
+    useConfigStore.getState().applyDefaultModelSelection({
+      projectDefaultModel: currentProject?.defaultModel,
+      projectDefaultVariant: currentProject?.defaultVariant,
+    })
+  }
+  const activationOptions = { preserveManualModel: !projectChanged && draft.target === 'project' }
+  const worktreeProject = projectOfWorktreeRoot(configDirectory, draft.selectedProjectId, availableWorktreesByProject)
+  if (configDirectory && worktreeProject) {
+    useSessionUIStore.getState().setDraftWorktreeStartDirectory(draft.draftId, configDirectory, null)
+  }
+  const isDraftStillCurrent = () => {
+    const current = useSessionUIStore.getState()
+    return revision === draftDefaultsRevision && getRuntimeKey() === runtimeKey
+      && current.newSessionDraft.open && current.newSessionDraft.draftId === draft.draftId
+  }
+  const activation = configDirectory && worktreeProject
+    ? resolveStartDirectory(worktreeProject, configDirectory).then(({ directory }) => directory, () => configDirectory).then(async (directory) => {
+      if (!isDraftStillCurrent()) return
+      useSessionUIStore.getState().setDraftWorktreeStartDirectory(draft.draftId, configDirectory, directory)
+      await activateConfigForDirectory(directory, activationOptions)
+    })
+    : !configDirectory && draft.target === "chat"
+      ? resolveChatsRootDirectory().then(async (chatsRoot) => {
+        if (!isDraftStillCurrent()) return
+        const activated = activateConfigForDirectory(chatsRoot, activationOptions)
+        applyDefaults()
+        await activated
+      }, () => undefined)
+      : activateConfigForDirectory(configDirectory, activationOptions)
+  applyDefaults()
+  void activation.then(() => {
+    const current = useSessionUIStore.getState()
+    if (revision !== draftDefaultsRevision || getRuntimeKey() !== runtimeKey
+      || current.currentSessionId || !current.newSessionDraft.open
+      || current.newSessionDraft.draftId !== draft.draftId
+      || current.newSessionDraft.target !== draft.target
+      || current.newSessionDraft.selectedProjectId !== draft.selectedProjectId
+      || useConfigStore.getState().selectionSource === 'manual'
+      || useConfigStore.getState().currentVariantSelection.override !== undefined) return
+    applyDefaults()
+  })
+}
+
+let draftDefaultsRevision = 0
+
+const DEFAULT_DRAFT: NewSessionDraftState = {
+  draftId: 0,
+  open: false,
+  directoryOverride: null,
+  parentID: null,
+  target: "chat",
+}
+let nextDraftId = 1
+const pendingChatDirectoryByDraft = new Map<string, Promise<string | null>>()
+
+const activeSessionByRuntime = new Map<string, string | null>()
+type RuntimeSessionMemory = {
+  sessionId: string | null
+  directory: string | null
+  draft: NewSessionDraftState
+  worktreeMetadata: Map<string, WorktreeMetadata>
+  availableWorktreesByProject: Map<string, WorktreeMetadata[]>
+}
+const runtimeSessionMemory = new Map<string, RuntimeSessionMemory>()
+
+const runtimeMemoryKey = (value?: string | null): string => {
+  const key = (value ?? getRuntimeKey()).trim()
+  return key || "default"
+}
+
+const cloneDraft = (draft: NewSessionDraftState): NewSessionDraftState => ({ ...draft })
+
+const writeRuntimeSessionMemory = (key: string, patch: Partial<RuntimeSessionMemory>): void => {
+  const current = runtimeSessionMemory.get(key)
+  runtimeSessionMemory.set(key, {
+    sessionId: current?.sessionId ?? null,
+    directory: current?.directory ?? null,
+    draft: current?.draft ? cloneDraft(current.draft) : { ...DEFAULT_DRAFT },
+    worktreeMetadata: current?.worktreeMetadata ?? new Map(),
+    availableWorktreesByProject: current?.availableWorktreesByProject ?? new Map(),
+    ...patch,
+  })
+}
+
+type MaterializedDraftSession = {
+  sessionId: string
+  directory: string | null
+  syntheticParts?: SyntheticContextPart[]
+}
+
+export type PendingDraftSend = {
+  draftId: number
+  sessionCreated: boolean
+}
+
+const resolveProjectRefForWorktreeDirectory = (directory: string | null, projectId?: string | null): { id: string; path: string } | null => {
+  const projectsState = useProjectsStore.getState()
+  if (projectId) {
+    const project = projectsState.projects.find((entry) => entry.id === projectId)
+    if (project?.path) return { id: project.id, path: project.path }
+  }
+  const resolved = resolveProjectForSessionDirectory(projectsState.projects, useSessionUIStore.getState().availableWorktreesByProject, directory)
+  return resolved?.path ? { id: resolved.id, path: resolved.path } : null
+}
+
+const waitForWorktreeBootstrapIfConfigured = async (directory: string | null, projectId?: string | null): Promise<void> => {
+  if (!directory) return
+  const project = resolveProjectRefForWorktreeDirectory(directory, projectId)
+  if (project && await getWorktreeSetupWaitEnabled(project)) {
+    await waitForWorktreeBootstrap(directory)
+  }
+}
+
+const projectOfWorktreeRoot = (
+  directory: string | null,
+  projectId: string | null | undefined,
+  availableWorktreesByProject: ReadonlyMap<string, readonly WorktreeMetadata[]>,
+): { id: string; path: string } | null => {
+  if (!directory) return null
+  const target = normalizePath(directory)
+  const isWorktreeRoot = [...availableWorktreesByProject.values()]
+    .some((worktrees) => worktrees.some((worktree) => normalizePath(worktree.path) === target))
+  return isWorktreeRoot ? resolveProjectRefForWorktreeDirectory(directory, projectId) : null
+}
+
+const resolveDraftStartDirectory = async (directory: string | null, projectId?: string | null): Promise<string | null> => {
+  const project = projectOfWorktreeRoot(directory, projectId, useSessionUIStore.getState().availableWorktreesByProject)
+  return directory && project ? resolveWorktreeStartDirectory(project, directory) : directory
+}
+
+const resolveActiveProjectDirectory = (draft: NewSessionDraftState): string | null => {
+  const projectsState = useProjectsStore.getState()
+  return normalizePath(
+    projectsState.getActiveProject()?.path
+      ?? (draft.selectedProjectId
+        ? projectsState.projects.find((project) => project.id === draft.selectedProjectId)?.path
+        : null)
+      ?? null,
+  )
+}
+
+const isRecoverableDraftDirectory = (draft: NewSessionDraftState, directory: string | null): directory is string =>
+  Boolean(directory)
+  && draft.open
+  && draft.preserveDirectoryOverride !== true
+  && !draft.pendingWorktreeRequestId
+  && !draft.bootstrapPendingDirectory
+  && normalizePath(draft.directoryOverride) === normalizePath(directory)
+
+const recoverMissingDraftDirectory = async (draft: NewSessionDraftState, directory: string | null): Promise<string | null> => {
+  if (!isRecoverableDraftDirectory(draft, directory)) return directory
+  const activeProjectDirectory = resolveActiveProjectDirectory(draft)
+  if (!activeProjectDirectory || normalizePath(directory) === activeProjectDirectory) return directory
+  const availability = await piClient.getDirectoryAvailability(directory)
+  return availability === "missing" ? activeProjectDirectory : directory
+}
+
+const resolveCreatableDraftDirectory = async (
+  draft: NewSessionDraftState,
+  requestedDirectory: string | null | undefined,
+): Promise<{ status: "ok"; directory: string | null | undefined } | { status: "aborted" }> => {
+  const directory = requestedDirectory ?? piClient.getDirectory() ?? null
+  if (!isRecoverableDraftDirectory(draft, directory)) {
+    return { status: "ok", directory }
+  }
+
+  const activeProjectDirectory = resolveActiveProjectDirectory(draft)
+  if (!activeProjectDirectory || normalizePath(directory) === activeProjectDirectory) {
+    return { status: "ok", directory }
+  }
+
+  const runtimeKey = getRuntimeKey()
+  const draftDirectory = draft.directoryOverride
+  const availability = await piClient.getDirectoryAvailability(directory)
+  const currentDraft = useSessionUIStore.getState().newSessionDraft
+  const currentDirectory = normalizePath(currentDraft.directoryOverride)
+  const capturedDirectory = normalizePath(draftDirectory)
+  const recoveredToActiveProject = currentDirectory === activeProjectDirectory
+    && capturedDirectory !== activeProjectDirectory
+  const draftChanged = !currentDraft.open
+    || currentDraft.preserveDirectoryOverride !== draft.preserveDirectoryOverride
+    || currentDraft.pendingWorktreeRequestId !== draft.pendingWorktreeRequestId
+    || (currentDirectory !== capturedDirectory && !recoveredToActiveProject)
+
+  if (getRuntimeKey() !== runtimeKey || draftChanged) {
+    return { status: "aborted" }
+  }
+
+  if (recoveredToActiveProject) {
+    return { status: "ok", directory: activeProjectDirectory }
+  }
+
+  return {
+    status: "ok",
+    directory: availability === "missing" ? activeProjectDirectory : directory,
+  }
+}
+
+const recoverStaleDraftDirectory = async (openedDraft: NewSessionDraftState): Promise<void> => {
+  if (openedDraft.target !== "project") return
+
+  const resolved = await resolveCreatableDraftDirectory(openedDraft, openedDraft.directoryOverride)
+  if (resolved.status !== "ok") return
+  const recovered = normalizePath(resolved.directory ?? null)
+  const original = normalizePath(openedDraft.directoryOverride)
+  if (!recovered || recovered === original) return
+
+  const currentDraft = useSessionUIStore.getState().newSessionDraft
+  if (!currentDraft.open) return
+  if (currentDraft.target !== "project") return
+  if (currentDraft.preserveDirectoryOverride === true) return
+  if (currentDraft.pendingWorktreeRequestId) return
+  if (normalizePath(currentDraft.directoryOverride) !== original) return
+
+  const recoveredProject = useProjectsStore.getState().projects.find((project) => (
+    normalizePath(project.path) === recovered
+  ))
+  const nextDraft: NewSessionDraftState = {
+    ...currentDraft,
+    selectedProjectId: recoveredProject?.id ?? currentDraft.selectedProjectId,
+    directoryOverride: recovered,
+  }
+  useSessionUIStore.setState({ newSessionDraft: nextDraft })
+  writeRuntimeSessionMemory(runtimeMemoryKey(), { draft: nextDraft })
+  persistDraftTarget({ projectId: nextDraft.selectedProjectId ?? null, directory: recovered, target: nextDraft.target })
+  void activateConfigForDirectory(recovered)
+}
+
+const createSessionWithDraftLifecycle = async (
+  title?: string,
+  directoryOverride?: string | null,
+  metadata?: Metadata,
+  selectionTransition?: "submitted-draft",
+  selection?: SessionCreateSelection,
+): Promise<Session | null> => {
+  const store = useSessionUIStore.getState()
+  const draft = store.newSessionDraft
+  const targetFolderId = draft.targetFolderId
+
+  try {
+    const resolved = await resolveCreatableDraftDirectory(draft, directoryOverride)
+    if (resolved.status === "aborted") return null
+    const directory = resolved.directory
+    const session = await createSessionAction(title, directory, metadata, selectionTransition, selection)
+    if (!session) return null
+
+    useSessionUIStore.getState().closeNewSessionDraft()
+
+    if (targetFolderId) {
+      const currentStore = useSessionUIStore.getState()
+      const scopeDirectory = directory || currentStore.lastLoadedDirectory || session.directory
+      const scopeKey = getChatsRootFromDirectory(scopeDirectory) ?? scopeDirectory
+      if (scopeKey) {
+        useSessionFoldersStore.getState().addSessionToFolder(scopeKey, targetFolderId, session.id)
+      }
+    }
+
+    return session
+  } catch (error) {
+    console.error("[session-ui-store] createSession failed", error)
+    return null
+  }
+}
+
+type DraftSessionSelection = {
+  providerID: string
+  modelID: string
+  variant?: string | null
+}
+
+const draftSessionCreateSelection = (selection: DraftSessionSelection): SessionCreateSelection => ({
+  model: { providerID: selection.providerID, id: selection.modelID, variant: selection.variant },
+})
+
+const resolveDraftTargetDirectory = async (draft: NewSessionDraftState): Promise<string | null> => {
+  const store = useSessionUIStore.getState()
+  let directory = draft.bootstrapPendingDirectory ?? draft.directoryOverride ?? null
+
+  if (draft.pendingWorktreeRequestId) {
+    const requestId = draft.pendingWorktreeRequestId
+    directory = await waitForPendingDraftWorktreeRequest(requestId)
+    store.resolvePendingDraftWorktreeTarget(requestId, directory)
+  }
+
+  if (draft.target === "chat") {
+    directory = await store.prepareChatDraftDirectory()
+    if (!directory) throw new Error("Failed to prepare chat directory")
+    const currentDraft = useSessionUIStore.getState().newSessionDraft
+    if (currentDraft.draftId === draft.draftId) {
+      useSessionUIStore.setState({
+        newSessionDraft: { ...currentDraft, preparedChatDirectory: null },
+      })
+    }
+  }
+
+  return directory
+}
+
+const resolveDraftCreateDirectory = async (draft: NewSessionDraftState, directory: string | null): Promise<string | null> => {
+  const draftProjectId = draft.selectedProjectId ?? null
+  await waitForWorktreeBootstrapIfConfigured(directory, draftProjectId)
+  const startDirectory = await resolveDraftStartDirectory(directory, draftProjectId)
+  return recoverMissingDraftDirectory(draft, startDirectory)
+}
+
+const resolveDraftSessionDirectory = async (
+  draft: NewSessionDraftState,
+  chatDirectoryCleanup: CapturedChatDirectoryCleanup | null,
+): Promise<string | null | undefined> => {
+  const draftProjectId = draft.selectedProjectId ?? null
+  let directory = await resolveDraftTargetDirectory(draft)
+  await waitForWorktreeBootstrapIfConfigured(directory, draftProjectId)
+  directory = await resolveDraftStartDirectory(directory, draftProjectId)
+  const resolved = await resolveCreatableDraftDirectory(draft, directory)
+  if (resolved.status === "aborted") {
+    if (draft.target === "chat") await deletePreparedChatDirectory(directory, chatDirectoryCleanup)
+    throw new Error("Failed to create session")
+  }
+  return resolved.directory
+}
+
+const finishDraftSession = (
+  draft: NewSessionDraftState,
+  created: Session,
+  requestedDirectory: string | null | undefined,
+): string | null => {
+  const isChatDraft = draft.target === "chat"
+  const createdDirectory = normalizePath(created.directory ?? requestedDirectory ?? null)
+
+  if (isChatDraft && !useSessionDisplayStore.getState().showChatsSection) {
+    useSessionDisplayStore.getState().setShowChatsSection(true)
+    void import("@/lib/persistence")
+      .then(({ updateDesktopSettings }) => updateDesktopSettings({ sidebarShowChatsSection: true }))
+      .catch((error) => {
+        console.warn("Failed to save the shown Chats section:", error)
+      })
+  }
+
+  persistDraftTarget({
+    projectId: draft.selectedProjectId ?? null,
+    directory: createdDirectory,
+    target: draft.target,
+  })
+
+  void activateConfigForDirectory(createdDirectory).catch((error) => {
+    console.warn("Failed to activate directory after creating session:", error)
+  })
+
+  const permissionMode = permissionModeForNewSession(
+    draft.permissionMode,
+    false,
+    useUIStore.getState().permissionDefaultMode,
+  )
+  if (permissionMode) {
+    void import("@/stores/permissionStore")
+      .then(({ usePermissionStore }) => usePermissionStore.getState().setSessionMode(created.id, permissionMode))
+      .catch((error) => {
+        console.warn("Failed to apply the draft permission mode to the new session:", error)
+      })
+  }
+
+  if (draft.targetFolderId) {
+    const scopeDirectory = requestedDirectory || useSessionUIStore.getState().lastLoadedDirectory || created.directory
+    const scopeKey = getChatsRootFromDirectory(scopeDirectory) ?? scopeDirectory
+    if (scopeKey) {
+      useSessionFoldersStore.getState().addSessionToFolder(scopeKey, draft.targetFolderId, created.id)
+    }
+  }
+
+  return createdDirectory
+}
+
+const saveDraftSessionSelection = (sessionId: string, selection: DraftSessionSelection): void => {
+  useSelectionStore.getState().saveSessionModelSelection(sessionId, selection.providerID, selection.modelID)
+}
+
+type CapturedChatDirectoryCleanup = (directory: string) => Promise<void>
+
+const captureChatDirectoryCleanup = async (
+  target: NewSessionDraftState["target"],
+  expectedRuntimeKey: string,
+): Promise<CapturedChatDirectoryCleanup | null> => {
+  return target === "chat" ? captureChatCleanup(expectedRuntimeKey) : null
+}
+
+const deletePreparedChatDirectory = async (
+  directory: string | null | undefined,
+  cleanup: CapturedChatDirectoryCleanup | null,
+): Promise<void> => {
+  if (!directory) return
+  await cleanup?.(directory)
+}
+
+export async function materializeOpenDraftSession(
+  selection: DraftSessionSelection,
+  draftOverride?: NewSessionDraftState,
+  expectedRuntimeKey = getRuntimeKey(),
+): Promise<MaterializedDraftSession | null> {
+  const draft = draftOverride ?? useSessionUIStore.getState().newSessionDraft
+  if (!draft?.open) return null
+  const assertRuntimeCurrent = () => {
+    if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("Message was not sent because the runtime changed.")
+  }
+  assertRuntimeCurrent()
+  const chatDirectoryCleanup = await captureChatDirectoryCleanup(draft.target, expectedRuntimeKey)
+  assertRuntimeCurrent()
+
+  const directory = await resolveDraftSessionDirectory(draft, chatDirectoryCleanup)
+  if (getRuntimeKey() !== expectedRuntimeKey) {
+    if (draft.target === "chat") await deletePreparedChatDirectory(directory, chatDirectoryCleanup)
+    assertRuntimeCurrent()
+  }
+  const created = await createSessionAction(
+    draft.title,
+    directory,
+    undefined,
+    "submitted-draft",
+    draftSessionCreateSelection(selection),
+    "open",
+    undefined,
+    expectedRuntimeKey,
+  )
+  if (!created?.id) {
+    if (draft.target === "chat") await deletePreparedChatDirectory(directory, chatDirectoryCleanup)
+    assertRuntimeCurrent()
+    throw new Error("Failed to create session")
+  }
+  assertRuntimeCurrent()
+  useSessionUIStore.getState().closeNewSessionDraft()
+
+  const createdDirectory = finishDraftSession(draft, created, directory)
+  if (draft.projectContextPins) {
+    await syncSessionKnowledge(createdDirectory, created.id, undefined, expectedRuntimeKey, draft.projectContextPins)
+  }
+  saveDraftSessionSelection(created.id, selection)
+
+  return {
+    sessionId: created.id,
+    directory: createdDirectory,
+    syntheticParts: draft.syntheticParts,
+  }
+}
+
+export class DraftSendError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly directory: string,
+    readonly sessionCreated: boolean,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    this.name = "DraftSendError"
+  }
+}
+
+const sentDraftIds = new Set<number>()
+
+const setPendingDraftSend = (sessionId: string, state: PendingDraftSend | null): void => {
+  useSessionUIStore.setState((current) => {
+    if (state === null && !current.pendingDraftSends.has(sessionId)) return current
+    const next = new Map(current.pendingDraftSends)
+    if (state === null) next.delete(sessionId)
+    else next.set(sessionId, state)
+    return { pendingDraftSends: next }
+  })
+}
+
+const reopenDraftAfterFailedCreation = (
+  draft: NewSessionDraftState,
+  sessionId: string,
+  directory: string,
+  runtimeKey: string,
+): void => {
+  sentDraftIds.delete(draft.draftId)
+  const reopened: NewSessionDraftState = {
+    ...draft,
+    preparedChatDirectory: null,
+    pendingWorktreeRequestId: null,
+    directoryOverride: draft.target === "chat" ? draft.directoryOverride : directory,
+  }
+  if (getRuntimeKey() !== runtimeKey) {
+    const capturedKey = runtimeMemoryKey(runtimeKey)
+    const capturedMemory = runtimeSessionMemory.get(capturedKey)
+    if (capturedMemory && capturedMemory.sessionId !== sessionId) return
+    writeRuntimeSessionMemory(capturedKey, {
+      sessionId: null,
+      directory: reopened.directoryOverride ?? null,
+      draft: reopened,
+    })
+    activeSessionByRuntime.set(capturedKey, null)
+    clearLastActiveSession(capturedKey)
+    return
+  }
+  const store = useSessionUIStore.getState()
+  if (store.currentSessionId !== sessionId) return
+  store.setCurrentSession(null, reopened.directoryOverride)
+  useSessionUIStore.setState({ newSessionDraft: reopened })
+  writeRuntimeSessionMemory(runtimeMemoryKey(), { sessionId: null, directory: reopened.directoryOverride ?? null, draft: reopened })
+  clearLastActiveSession(runtimeMemoryKey())
+}
+const flattenWorktreeMap = (map: Map<string, WorktreeMetadata[]>): WorktreeMetadata[] => {
+  const out: WorktreeMetadata[] = []
+  for (const list of map.values()) out.push(...list)
+  return out
+}
+const PERSISTED_WORKTREE_MAP = readPersistedWorktreeTopology(runtimeMemoryKey())
+export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
+  currentSessionId: null,
+  currentSessionDirectory: null,
+  currentSessionKeepsSingleProject: false,
+  materializedDraftSessionId: null,
+  pendingDraftSends: new Map(),
+  newSessionDraft: { ...DEFAULT_DRAFT },
+  abortPromptSessionId: null,
+  abortPromptExpiresAt: null,
+  error: null,
+  worktreeMetadata: new Map(),
+  availableWorktrees: flattenWorktreeMap(PERSISTED_WORKTREE_MAP),
+  availableWorktreesByProject: PERSISTED_WORKTREE_MAP,
+  worktreeDiscoveryByProject: new Map(),
+  webUICreatedSessions: new Set(),
+  sessionAbortFlags: new Map(),
+  abortControllers: new Map(),
+  isLoading: false,
+  lastLoadedDirectory: null,
+
+  setCurrentSession: (id, directoryHint?: string | null, options?: SetCurrentSessionOptions) => {
+    const navigationRevision = ++admissionNavigationRevision
+    if (id) {
+      const record = useGlobalSessionsStore.getState().entityById.get(id)
+      const directory = withAdmittedLineage(id, (record ? resolveGlobalSessionDirectory(record) : null)
+        ?? resolveSessionDirectory(id, (sid) => get().worktreeMetadata.get(sid))
+        ?? normalizePath(directoryHint))
+      if (!directory || !isSessionAdmitted(directory)) {
+        const runtimeKey = getRuntimeKey()
+        const stillSelected = () => navigationRevision === admissionNavigationRevision && runtimeKey === getRuntimeKey()
+        void (async () => {
+          const destination = directory ?? resolveGlobalSessionDirectory(await piClient.getSession(id))
+          if (!destination || !stillSelected()) return
+          const admitted = await admitSession(id, destination, true)
+          if (!admitted || !stillSelected()) return
+          get().setCurrentSession(id, admitted, options)
+        })().catch((error) => console.warn('[session-admission] Could not open the session:', error))
+        return
+      }
+      directoryHint = directory
+    }
+    const materializedDraftSessionId = id && options?.transition === "submitted-draft" ? id : null
+    if (get().materializedDraftSessionId !== materializedDraftSessionId) {
+      set({ materializedDraftSessionId })
+    }
+    const leavesChatDraft = Boolean(id) && get().newSessionDraft.open && get().newSessionDraft.target === "chat"
+    if (id) {
+      get().closeNewSessionDraft()
+    }
+
+    const key = runtimeMemoryKey()
+    activeSessionByRuntime.set(key, id)
+
+    const previousSessionId = get().currentSessionId
+    const directoryState = useDirectoryStore.getState()
+
+    const sessionDir = resolveSessionDirectory(
+      id,
+      (sid) => get().worktreeMetadata.get(sid),
+    )
+    const fallbackDir = piClient.getDirectory() ?? directoryState.currentDirectory ?? null
+    const knownDir = (directoryHint ? normalizePath(directoryHint) : null) ?? sessionDir
+    const resolvedDir = knownDir ?? fallbackDir
+    const isGuessedDir = knownDir === null
+    const projectsState = useProjectsStore.getState()
+    const sessionProject = resolvedDir
+      ? resolveProjectForSessionDirectory(
+        projectsState.projects,
+        get().availableWorktreesByProject,
+        resolvedDir,
+      )
+      : null
+
+    if (id) {
+      void fetchMessagesForSession(id, resolvedDir)
+    }
+
+    set({
+      currentSessionId: id,
+      currentSessionDirectory: id ? resolvedDir ?? null : null,
+      currentSessionKeepsSingleProject: Boolean(id && options?.keepSingleProject),
+    })
+    guessedSelectionSessionId = isGuessedDir && id ? id : null
+    const rememberedDir = isGuessedDir ? null : resolvedDir ?? null
+    writeRuntimeSessionMemory(key, { sessionId: id, directory: rememberedDir })
+    if (id) {
+      persistLastActiveSession(key, { sessionId: id, directory: rememberedDir })
+    }
+
+    try {
+      if (resolvedDir && directoryState.currentDirectory !== resolvedDir) {
+        directoryState.setDirectory(resolvedDir, { showOverlay: false })
+      } else if (resolvedDir && leavesChatDraft) {
+        void activateConfigForDirectory(resolvedDir).catch((error) => {
+          console.warn("Failed to activate directory after leaving a chat draft:", error)
+        })
+      }
+      if (sessionProject && projectsState.activeProjectId !== sessionProject.id) {
+        projectsState.setActiveProjectIdOnly(sessionProject.id)
+      }
+      if (id && !isGuessedDir && sessionProject && !options?.keepSingleProject) {
+        useSessionDisplayStore.getState().setSingleProjectId(sessionProject.id)
+      }
+      piClient.setDirectory(resolvedDir ?? undefined)
+    } catch (e) {
+      console.warn("Failed to set the host directory for session switch:", e)
+    }
+
+    if (previousSessionId && previousSessionId !== id) {
+      const prevId = previousSessionId
+      const newId = id
+      queueMicrotask(() => {
+        const current = get().currentSessionId
+        if (current !== newId) return
+        const memState = getViewportSessionMemory(prevId)
+        if (!memState?.isStreaming) {
+          const prevMessages = getSyncMessages(prevId)
+          if (prevMessages.length > 0) {
+            useViewportStore.getState().updateViewportAnchor(prevId, prevMessages.length - 1)
+          }
+        }
+      });
+    }
+
+    if (id) {
+      if (previousSessionId !== id) releaseKeptUnreadMarks()
+      markSessionViewed(id)
+      setActiveSession(resolvedDir ?? "", id)
+    } else {
+      setActiveSession("", "")
+    }
+  },
+
+  clearMaterializedDraftSession: (sessionId) => {
+    if (get().materializedDraftSessionId !== sessionId) return
+    set({ materializedDraftSessionId: null })
+  },
+
+  prepareForRuntimeSwitch: (apiBaseUrl?: string | null) => {
+    draftDefaultsRevision += 1
+    const key = runtimeMemoryKey(apiBaseUrl)
+    const directoryState = useDirectoryStore.getState()
+    const directory = isTransientRuntimeKey(key) || isDirectoryUnknown(directoryState)
+      ? null
+      : directoryState.currentDirectory || null
+    const currentSessionId = get().currentSessionId
+    const directorySnapshot = directory ? getDirectoryState(directory) : null
+    rememberRuntimeLiveStatus({
+      runtimeKey: key,
+      directory,
+      sessionId: currentSessionId,
+      status: currentSessionId ? directorySnapshot?.session_status?.[currentSessionId] : null,
+    })
+    activeSessionByRuntime.set(key, get().currentSessionId)
+    writeRuntimeSessionMemory(key, {
+      sessionId: currentSessionId,
+      directory,
+      draft: cloneDraft(get().newSessionDraft),
+      worktreeMetadata: new Map(get().worktreeMetadata),
+      availableWorktreesByProject: new Map(get().availableWorktreesByProject),
+    })
+  },
+
+  restoreForRuntimeSwitch: (apiBaseUrl?: string | null, previousRuntimeKey?: string | null) => {
+    const key = runtimeMemoryKey(apiBaseUrl)
+    const memory = runtimeSessionMemory.get(key)
+    const restoredSessionId = memory?.sessionId ?? activeSessionByRuntime.get(key) ?? null
+    const restoredDraft = memory?.draft ? cloneDraft(memory.draft) : { ...DEFAULT_DRAFT }
+    const restoredDirectory = memory?.directory ?? null
+    const availableWorktreesByProject = memory?.availableWorktreesByProject
+      ?? readPersistedWorktreeTopology(key)
+    const admitted = restoredSessionId && isSessionDirectoryAdmitted(restoredDirectory, useProjectsStore.getState().projects, availableWorktreesByProject)
+    if (restoredDirectory && (!restoredSessionId || admitted)) {
+      useDirectoryStore.getState().setDirectory(restoredDirectory, { showOverlay: false })
+    } else if (previousRuntimeKey && previousRuntimeKey !== key && !isTransientRuntimeKey(previousRuntimeKey)) {
+      useDirectoryStore.getState().resetForRuntimeSwitch()
+    }
+    set({
+      currentSessionId: admitted ? restoredSessionId : null,
+      currentSessionDirectory: admitted ? restoredDirectory : null,
+      currentSessionKeepsSingleProject: false,
+      newSessionDraft: restoredSessionId ? { ...DEFAULT_DRAFT } : restoredDraft,
+      abortPromptSessionId: null,
+      abortPromptExpiresAt: null,
+      error: null,
+      worktreeMetadata: memory?.worktreeMetadata ?? new Map(),
+      availableWorktrees: flattenWorktreeMap(availableWorktreesByProject),
+      availableWorktreesByProject,
+      sessionAbortFlags: new Map(),
+        })
+    if (admitted) {
+      setActiveSession(restoredDirectory ?? piClient.getDirectory() ?? "", restoredSessionId)
+    } else {
+      setActiveSession("", "")
+      if (!restoredSessionId && restoredDraft.open && restoredDraft.worktreeStartDirectory?.directory === null) {
+        applyDraftTargetSelectionDefaults(restoredDraft, availableWorktreesByProject, undefined, restoredDraft)
+      }
+      const record = restoredSessionId ? useGlobalSessionsStore.getState().entityById.get(restoredSessionId) : null
+      const directory = (record ? resolveGlobalSessionDirectory(record) : null) ?? restoredDirectory
+      if (restoredSessionId && isSessionAdmitted(directory)) get().setCurrentSession(restoredSessionId, directory)
+    }
+  },
+
+
+
+  openNewSessionDraft: (options) => {
+    if (!options?.automatic) admissionNavigationRevision += 1
+    if (!options?.automatic) {
+      clearLastActiveSession(runtimeMemoryKey())
+    }
+    const projectsState = useProjectsStore.getState()
+    const projects = projectsState.projects
+    const availableWorktreesByProject = get().availableWorktreesByProject
+    const activeProject = projectsState.getActiveProject()
+    const currentDirectory = normalizePath(useDirectoryStore.getState().currentDirectory ?? null)
+    const persistedTarget = readPersistedDraftTarget()
+
+    const isScratchDirectory = (directory: string): boolean => isChatDirectoryPath(directory)
+    const rawExplicitDirectory = options?.directoryOverride !== undefined
+      ? normalizePath(options.directoryOverride)
+      : null
+    const explicitDirectoryIsChat = rawExplicitDirectory !== null && isScratchDirectory(rawExplicitDirectory)
+    const explicitDirectory = explicitDirectoryIsChat ? null : rawExplicitDirectory
+    const persistedProjectById = persistedTarget?.projectId
+      ? projects.find((p) => p.id === persistedTarget.projectId) ?? null
+      : null
+    const persistedProjectByDir = resolveDraftProjectForDirectory(projects, availableWorktreesByProject, persistedTarget?.directory ?? null)
+    const currentDirProject = resolveDraftProjectForDirectory(projects, availableWorktreesByProject, currentDirectory)
+    const isImplicitExternalChatFallback = currentDirectory !== null
+      && !isScratchDirectory(currentDirectory)
+      && currentDirProject === null
+      && options?.automatic !== true
+      && options?.target === undefined
+      && options?.directoryOverride === undefined
+      && options?.selectedProjectId === undefined
+    const persistedProject = persistedProjectById ?? persistedProjectByDir
+
+    const restoresProjectTarget = !options?.target
+      && options?.directoryOverride === undefined
+      && options?.selectedProjectId === undefined
+      && persistedTarget?.target === "project"
+      && persistedProject !== null
+      && !isImplicitExternalChatFallback
+
+    let target = options?.target
+    if (!target) {
+      const hasExplicitProjectTarget = (options?.directoryOverride !== undefined && !explicitDirectoryIsChat)
+        || (options?.selectedProjectId !== undefined && options.selectedProjectId !== CHAT_DRAFT_PROJECT_ID)
+      target = options?.selectedProjectId === CHAT_DRAFT_PROJECT_ID
+        ? "chat"
+        : hasExplicitProjectTarget || restoresProjectTarget
+          ? "project"
+          : "chat"
+    }
+    const explicitProject = target === "project" && options?.selectedProjectId
+      ? projects.find((p) => p.id === options.selectedProjectId) ?? null
+      : null
+
+    const inferredProjectFromDir = resolveDraftProjectForDirectory(projects, availableWorktreesByProject, explicitDirectory)
+    const fallbackProject = (() => {
+      if (activeProject) return activeProject
+      if (projectsState.activeProjectId) return projects.find((p) => p.id === projectsState.activeProjectId) ?? null
+      return projects[0] ?? null
+    })()
+
+    const selectedProject = target === "chat" ? null : (() => {
+      if (explicitProject) return explicitProject
+      if (explicitDirectory !== null) return inferredProjectFromDir
+      if (currentDirectory && !isScratchDirectory(currentDirectory)) return currentDirProject
+      return persistedProject ?? fallbackProject
+    })()
+
+    const keepsDraft = (dir: string): boolean => !isScratchDirectory(dir)
+    const directory = target === "chat" ? null : (() => {
+      if (explicitDirectory !== null) return explicitDirectory
+      if (explicitProject) return normalizePath(explicitProject.path ?? null)
+      if (currentDirectory && keepsDraft(currentDirectory)) return currentDirectory
+      if (persistedTarget?.directory && keepsDraft(persistedTarget.directory)) return persistedTarget.directory
+      return normalizePath(selectedProject?.path ?? null)
+    })()
+
+    if (target === "chat") {
+      warmChatsRootDirectory()
+    }
+
+    if (!(target === "chat" && isImplicitExternalChatFallback)) {
+      persistDraftTarget({ projectId: selectedProject?.id ?? null, directory, target })
+    }
+
+    const nextDraft: NewSessionDraftState = {
+      draftId: nextDraftId++,
+      workDraftId: options?.workDraftId ?? createSessionDraftId(),
+      open: true,
+      target,
+      preparedChatDirectory: null,
+      selectedProjectId: selectedProject?.id ?? null,
+      directoryOverride: directory,
+      pendingWorktreeRequestId: options?.pendingWorktreeRequestId ?? null,
+      bootstrapPendingDirectory: normalizePath(options?.bootstrapPendingDirectory ?? null),
+      preserveDirectoryOverride: options?.preserveDirectoryOverride === true,
+      parentID: options?.parentID ?? null,
+      title: options?.title,
+      initialPrompt: options?.initialPrompt,
+      syntheticParts: options?.syntheticParts,
+      targetFolderId: options?.targetFolderId,
+      projectContextPins: options?.projectContextPins,
+    }
+
+    set({
+      newSessionDraft: nextDraft,
+      currentSessionId: null,
+      currentSessionDirectory: null,
+      currentSessionKeepsSingleProject: false,
+      error: null,
+    })
+
+    writeRuntimeSessionMemory(runtimeMemoryKey(), { sessionId: null, directory, draft: nextDraft })
+    if (options?.initialPrompt) {
+      useInputStore.getState().setPendingInputText(options.initialPrompt)
+    }
+
+    applyDraftTargetSelectionDefaults(nextDraft, availableWorktreesByProject, selectedProject)
+
+    if (directory && directory !== useDirectoryStore.getState().currentDirectory) {
+      useDirectoryStore.getState().setDirectory(directory)
+    }
+
+    void recoverStaleDraftDirectory(nextDraft)
+  },
+
+  prepareChatDraftDirectory: async () => {
+    const draft = get().newSessionDraft
+    if (!draft.open || draft.target !== "chat") return null
+    if (draft.preparedChatDirectory) return draft.preparedChatDirectory
+
+    const runtimeKey = getRuntimeKey()
+    const key = `${runtimeKey}:${draft.draftId}`
+    const existing = pendingChatDirectoryByDraft.get(key)
+    if (existing) return existing
+
+    const pending = (async () => {
+      const cleanup = await captureChatDirectoryCleanup("chat", runtimeKey)
+      if (getRuntimeKey() !== runtimeKey) return null
+      const directory = await createChatDirectory()
+      const current = get().newSessionDraft
+      if (
+        getRuntimeKey() !== runtimeKey
+        || !current.open
+        || current.target !== "chat"
+        || current.draftId !== draft.draftId
+      ) {
+        await deletePreparedChatDirectory(directory, cleanup)
+        return null
+      }
+      set({ newSessionDraft: { ...current, preparedChatDirectory: directory } })
+      trackPreparedChatFolder(runtimeKey, directory)
+      return directory
+    })().finally(() => {
+      pendingChatDirectoryByDraft.delete(key)
+    })
+    pendingChatDirectoryByDraft.set(key, pending)
+    return pending
+  },
+
+  closeNewSessionDraft: () => {
+    const currentDraft = get().newSessionDraft
+    if (currentDraft.preparedChatDirectory) {
+      void deleteChatDirectory(currentDraft.preparedChatDirectory).catch(() => undefined)
+    }
+    if (
+      !currentDraft.open
+      && currentDraft.selectedProjectId == null
+      && currentDraft.directoryOverride == null
+      && currentDraft.pendingWorktreeRequestId == null
+      && currentDraft.bootstrapPendingDirectory == null
+      && !currentDraft.preserveDirectoryOverride
+      && currentDraft.parentID == null
+      && currentDraft.title === undefined
+      && currentDraft.initialPrompt === undefined
+      && currentDraft.syntheticParts === undefined
+      && currentDraft.targetFolderId === undefined
+      && currentDraft.permissionMode === undefined
+    ) {
+      return
+    }
+    const nextDraft: NewSessionDraftState = {
+      draftId: currentDraft.draftId,
+      open: false,
+      target: "chat",
+      preparedChatDirectory: null,
+      selectedProjectId: null,
+      directoryOverride: null,
+      pendingWorktreeRequestId: null,
+      bootstrapPendingDirectory: null,
+      preserveDirectoryOverride: false,
+      parentID: null,
+      title: undefined,
+      initialPrompt: undefined,
+      syntheticParts: undefined,
+      targetFolderId: undefined,
+    }
+    set({
+      newSessionDraft: nextDraft,
+    })
+    writeRuntimeSessionMemory(runtimeMemoryKey(), { draft: nextDraft })
+  },
+
+  setNewSessionDraftTarget: (target) => {
+    const previousDraft = get().newSessionDraft
+    if (previousDraft.preparedChatDirectory && target.projectId !== CHAT_DRAFT_PROJECT_ID) {
+      void deleteChatDirectory(previousDraft.preparedChatDirectory).catch(() => undefined)
+    }
+    let nextDirectory: string | null = null
+    set((s) => {
+      nextDirectory = normalizePath(target.directoryOverride ?? s.newSessionDraft.directoryOverride)
+      return {
+        newSessionDraft: {
+          ...s.newSessionDraft,
+          target: target.projectId === CHAT_DRAFT_PROJECT_ID ? "chat" : "project",
+          preparedChatDirectory: target.projectId === CHAT_DRAFT_PROJECT_ID ? s.newSessionDraft.preparedChatDirectory : null,
+          selectedProjectId: target.projectId ?? target.selectedProjectId ?? s.newSessionDraft.selectedProjectId,
+          directoryOverride: target.projectId === CHAT_DRAFT_PROJECT_ID ? null : target.directoryOverride ?? s.newSessionDraft.directoryOverride,
+        },
+      }
+    })
+
+    applyDraftTargetSelectionDefaults(get().newSessionDraft, get().availableWorktreesByProject, undefined, previousDraft)
+
+    const nextDraft = get().newSessionDraft
+    persistDraftTarget({
+      projectId: nextDraft.target === "chat" ? null : nextDraft.selectedProjectId ?? null,
+      directory: normalizePath(nextDraft.directoryOverride ?? null),
+      target: nextDraft.target,
+    })
+
+    if (nextDirectory && nextDirectory !== useDirectoryStore.getState().currentDirectory) {
+      useDirectoryStore.getState().setDirectory(nextDirectory)
+    }
+  },
+
+  setDraftPreserveDirectoryOverride: (value) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open) return s
+      return { newSessionDraft: { ...s.newSessionDraft, preserveDirectoryOverride: value } }
+    }),
+
+  setDraftPermissionMode: (mode) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open) return s
+      return { newSessionDraft: { ...s.newSessionDraft, permissionMode: mode } }
+    }),
+
+  setDraftProjectContextPin: (kind, id, pinned) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open) return s
+      const pins = s.newSessionDraft.projectContextPins ?? { notes: [], plans: [] }
+      const key = kind === "note" ? "notes" : "plans"
+      const next = new Set(pins[key])
+      if (pinned) next.add(id)
+      else next.delete(id)
+      return {
+        newSessionDraft: {
+          ...s.newSessionDraft,
+          projectContextPins: { ...pins, [key]: [...next] },
+        },
+      }
+    }),
+
+  acknowledgeSessionAbort: (sessionId) =>
+    set((s) => {
+      const flags = new Map(s.sessionAbortFlags)
+      const existing = flags.get(sessionId)
+      if (existing) flags.set(sessionId, { ...existing, acknowledged: true })
+      return { sessionAbortFlags: flags }
+    }),
+
+  clearAbortPrompt: () => set({ abortPromptSessionId: null, abortPromptExpiresAt: null }),
+
+  armAbortPrompt: (durationMs = 5000, sessionId) => {
+    const target = sessionId ?? get().currentSessionId
+    if (!target) return null
+    const expiresAt = Date.now() + durationMs
+    set({ abortPromptSessionId: target, abortPromptExpiresAt: expiresAt })
+    return expiresAt
+  },
+
+  clearError: () => set({ error: null }),
+
+  markSessionAsPialoCreated: (sessionId) =>
+    set((s) => {
+      const next = new Set(s.webUICreatedSessions)
+      next.add(sessionId)
+      return { webUICreatedSessions: next }
+    }),
+
+  isPialoCreatedSession: (sessionId) => get().webUICreatedSessions.has(sessionId),
+
+  setWorktreeMetadata: (sessionId, metadata, cwd) => {
+    if (metadata) {
+      useSessionWorktreeStore.getState().setAttachment(sessionId, {
+        worktreeRoot: metadata.worktreeRoot ?? metadata.path ?? null,
+        cwd: cwd ?? metadata.path ?? null,
+        branch: metadata.branch ?? null,
+        headState: metadata.headState ?? (metadata.branch ? 'branch' : 'detached'),
+        worktreeStatus: metadata.worktreeStatus ?? 'ready',
+        worktreeSource: metadata.worktreeSource ?? null,
+        legacy: false,
+        degraded: false,
+      })
+    } else {
+      useSessionWorktreeStore.getState().clearAttachment(sessionId)
+    }
+    set((s) => {
+      const map = new Map(s.worktreeMetadata)
+      if (metadata) map.set(sessionId, metadata)
+      else map.delete(sessionId)
+      return { worktreeMetadata: map }
+    })
+  },
+
+  overrideNewSessionDraftTarget: (options) => {
+    const previousDraft = get().newSessionDraft
+    let nextDirectory: string | null = null
+    set((s) => {
+      const nextDraft = { ...s.newSessionDraft, ...options }
+      nextDirectory = normalizePath(
+        typeof nextDraft.directoryOverride === "string" ? nextDraft.directoryOverride : null,
+      )
+      return { newSessionDraft: nextDraft }
+    })
+    applyDraftTargetSelectionDefaults(get().newSessionDraft, get().availableWorktreesByProject, undefined, previousDraft)
+
+    if (nextDirectory && nextDirectory !== useDirectoryStore.getState().currentDirectory) {
+      useDirectoryStore.getState().setDirectory(nextDirectory)
+    }
+  },
+
+  resolvePendingDraftWorktreeTarget: (requestId, directory, options) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open || s.newSessionDraft.pendingWorktreeRequestId !== requestId) return s
+      return {
+        newSessionDraft: {
+          ...s.newSessionDraft,
+          selectedProjectId: (options as Record<string, unknown> | undefined)?.projectId as string ?? s.newSessionDraft.selectedProjectId ?? null,
+          directoryOverride: normalizePath(directory),
+          pendingWorktreeRequestId: null,
+          bootstrapPendingDirectory: normalizePath((options as Record<string, unknown> | undefined)?.bootstrapPendingDirectory as string ?? s.newSessionDraft.bootstrapPendingDirectory ?? null),
+          preserveDirectoryOverride: ((options as Record<string, unknown> | undefined)?.preserveDirectoryOverride ?? true) as boolean,
+        },
+      }
+    }),
+
+  setDraftBootstrapPendingDirectory: (directory) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open) return s
+      return { newSessionDraft: { ...s.newSessionDraft, bootstrapPendingDirectory: normalizePath(directory) } }
+    }),
+
+  setDraftWorktreeStartDirectory: (draftId, worktreeRoot, directory) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open || s.newSessionDraft.draftId !== draftId) return s
+      return { newSessionDraft: { ...s.newSessionDraft, worktreeStartDirectory: { worktreeRoot, directory } } }
+    }),
+
+  setPendingDraftWorktreeRequest: (requestId) =>
+    set((s) => {
+      if (!s.newSessionDraft?.open) return s
+      return { newSessionDraft: { ...s.newSessionDraft, pendingWorktreeRequestId: requestId } }
+    }),
+
+  getWorktreeMetadata: (sessionId) => get().worktreeMetadata.get(sessionId),
+
+  sendMessage: async (
+    content: string,
+    providerID: string,
+    modelID: string,
+    attachments?: AttachedFile[],
+    additionalParts?: Array<{ text: string; modelText?: string; attachments?: AttachedFile[]; synthetic?: boolean; metadata?: ContextPartMetadata }>,
+    variant?: string | null,
+    inputMode?: "normal" | "shell",
+    options?: SendMessageOptions,
+  ) => {
+    const capturedTarget = options?.target
+    const effortRevision = options?.effortRevision ?? readEffortRevision(providerID, modelID)
+    const isCurrentRuntimeInstance = captureRuntimeInstance()
+    const capturedRuntimeKey = capturedTarget?.runtimeKey ?? getRuntimeKey()
+    if (capturedTarget && capturedTarget.runtimeKey !== getRuntimeKey()) {
+      throw new Error("Message was not sent because the runtime changed.")
+    }
+    return (async () => {
+      const draft = options?.draftSnapshot ?? get().newSessionDraft
+      if (capturedRuntimeKey !== getRuntimeKey()) {
+        throw new Error("Message was not sent because the runtime changed.")
+      }
+      const responseStyleInstruction = inputMode === "shell"
+        ? undefined
+        : fetchResponseStyleInstruction().catch(() => undefined)
+
+
+      if (!capturedTarget && !options?.sessionId && draft?.open) {
+        if (sentDraftIds.has(draft.draftId)) throw new Error("The session is still being created.")
+        sentDraftIds.add(draft.draftId)
+        const selection: DraftSessionSelection = { providerID, modelID, variant }
+        let directory: string | null = null
+        let chatDirectoryCleanup: CapturedChatDirectoryCleanup | null = null
+        try {
+          chatDirectoryCleanup = await captureChatDirectoryCleanup(draft.target, capturedRuntimeKey)
+          if (getRuntimeKey() !== capturedRuntimeKey) throw new Error("Message was not sent because the runtime changed.")
+          directory = (await resolveDraftTargetDirectory(draft)) ?? piClient.getDirectory() ?? null
+          if (!directory) throw new Error("Failed to create session")
+          if (getRuntimeKey() !== capturedRuntimeKey) {
+            throw new Error("Message was not sent because the runtime changed.")
+          }
+        } catch (error) {
+          if (draft.target === "chat") await deletePreparedChatDirectory(directory, chatDirectoryCleanup)
+          sentDraftIds.delete(draft.draftId)
+          throw error
+        }
+        const sessionDirectory = directory
+
+        const sessionId = descendingId("ses")
+        options?.progress?.sessionMinted?.(sessionId, draft.target === "chat" ? sessionDirectory : null)
+        saveDraftSessionSelection(sessionId, selection)
+        openPendingSessionTranscript(sessionId, sessionDirectory)
+        get().setCurrentSession(sessionId, sessionDirectory, { transition: "submitted-draft" })
+        setPendingDraftSend(sessionId, { draftId: draft.draftId, sessionCreated: false })
+        const releaseGate = () => setPendingDraftSend(sessionId, null)
+
+        let resolveSessionCreated!: (created: boolean) => void
+        const sessionCreatedOutcome = new Promise<boolean>((resolve) => { resolveSessionCreated = resolve })
+        const creation = (async () => {
+          try {
+            const createDirectory = await resolveDraftCreateDirectory(draft, sessionDirectory)
+            const created = await createSessionAction(
+              draft.title,
+              createDirectory,
+              undefined,
+              undefined,
+              draftSessionCreateSelection(selection),
+              "preserve",
+              sessionId,
+              capturedRuntimeKey,
+            )
+            if (!created?.id) throw new Error("Failed to create session")
+            if (created.id !== sessionId) {
+              console.error("[session-ui-store] the server created the session under another id", { requested: sessionId, created: created.id })
+              void deleteSessionAction(created.id).catch(() => undefined)
+              throw new Error("Failed to create session")
+            }
+            setPendingDraftSend(sessionId, { draftId: draft.draftId, sessionCreated: true })
+            if (draft.workDraftId) void useSessionDraftsStore.getState().discard(draft.workDraftId, { final: true }).catch(() => undefined)
+            const createdDirectory = finishDraftSession(draft, created, createDirectory) ?? sessionDirectory
+            if (createdDirectory !== normalizePath(sessionDirectory)) {
+              adoptSessionMove(sessionId, sessionDirectory, createdDirectory)
+              if (get().currentSessionId === sessionId) get().setCurrentSession(sessionId, createdDirectory, { transition: "submitted-draft" })
+            }
+            markSessionStatus(sessionId, createdDirectory, "busy")
+            const draftPins = draft.projectContextPins
+            const hasDraftPins = Boolean(draftPins?.notes.length || draftPins?.plans.length)
+            try {
+              await syncSessionKnowledge(createdDirectory, sessionId, inputMode === "shell" ? undefined : await responseStyleInstruction, capturedRuntimeKey, draftPins)
+            } catch (error) {
+              if (!hasDraftPins) throw error
+              void deleteSessionAction(sessionId).catch(() => undefined)
+              throw error
+            }
+            resolveSessionCreated(true)
+          } finally {
+            resolveSessionCreated(false)
+          }
+        })()
+        creation.catch(() => undefined)
+
+        const draftParts: typeof additionalParts = draft.syntheticParts?.length
+          ? [...(additionalParts || []), ...draft.syntheticParts]
+          : additionalParts
+        const historyIdentity = createInputHistoryIdentity(capturedRuntimeKey, sessionDirectory, sessionId)
+        const historySubmissions = options?.historySubmissions
+        const appendSubmissions = historyIdentity && historySubmissions?.length
+          ? () => useInputHistoryStore.getState().appendSubmissions(historyIdentity, historySubmissions)
+          : undefined
+
+        notifyMessageSent(sessionId)
+        useSessionTabsStore.getState().pinTab(sessionId)
+
+        markPendingUserSendAnimation(sessionId)
+
+        const files = attachments?.map(promptFileInput)
+
+        try {
+          const draftRoute = await routeMessage({
+            runtimeKey: capturedRuntimeKey,
+            sessionId,
+            directory: sessionDirectory,
+            content,
+            providerID,
+            modelID,
+            variant,
+            inputMode,
+            files,
+            appendSubmissions,
+            delivery: options?.delivery,
+            skills: options?.skills,
+            displayText: options?.displayText,
+            ready: creation,
+            beforeSend: () => { releaseGate(); options?.progress?.requestLeaving?.() },
+            onMessageMinted: options?.progress?.messageMinted,
+            markBusy: false,
+            additionalParts: draftParts?.map((p) => ({
+              text: p.text, modelText: p.modelText,
+              synthetic: p.synthetic,
+              metadata: p.metadata,
+              files: p.attachments?.map(promptFileInput),
+            })),
+          })
+          if (draftRoute !== "shell" && options?.recordEffort && isCurrentRuntimeInstance()) {
+            rememberEffort(providerID, modelID, variant ?? null, effortRevision)
+          }
+        } catch (error) {
+          const sessionCreated = await sessionCreatedOutcome
+          releaseGate()
+          const liveDirectory = getSyncSessionDirectory(sessionId) ?? sessionDirectory
+          if (sessionCreated) {
+            markSessionStatus(sessionId, liveDirectory, "idle")
+          } else {
+            await deletePreparedChatDirectory(sessionDirectory, chatDirectoryCleanup)
+            reopenDraftAfterFailedCreation(draft, sessionId, sessionDirectory, capturedRuntimeKey)
+          }
+          throw new DraftSendError(sessionId, liveDirectory, sessionCreated, error)
+        }
+        return
+      }
+
+      const targetSessionId = capturedTarget?.sessionId ?? options?.sessionId ?? get().currentSessionId
+      const settleModelPick = targetSessionId
+        ? useSelectionStore.getState().captureSessionModelPickSettlement(targetSessionId, providerID, modelID, capturedRuntimeKey)
+        : undefined
+      const resumeAfterSend = options?.userInitiated && inputMode !== 'shell' && targetSessionId
+        ? prepareUserMessageResume(targetSessionId, capturedRuntimeKey)
+        : undefined
+      if (targetSessionId) {
+        const viewportState = useViewportStore.getState()
+        const memState = getViewportSessionMemory(targetSessionId)
+        if (!memState || !memState.lastUserMessageAt) {
+          const newMemState = new Map(viewportState.sessionMemoryState)
+          newMemState.set(viewportSessionKey(targetSessionId), {
+            viewportAnchor: 0,
+            isStreaming: false,
+            lastAccessedAt: Date.now(),
+            backgroundMessageCount: 0,
+            ...memState,
+            lastUserMessageAt: Date.now(),
+          })
+          useViewportStore.setState({ sessionMemoryState: newMemState })
+        }
+      }
+
+      const currentSessionDirectory = targetSessionId
+        ? normalizePath(capturedTarget?.directory ?? options?.directory ?? get().getDirectoryForSession(targetSessionId))
+        : null
+      if (targetSessionId) {
+        notifyMessageSent(targetSessionId)
+        useSessionTabsStore.getState().pinTab(targetSessionId)
+      }
+
+      if (targetSessionId) {
+        markPendingUserSendAnimation(targetSessionId)
+      }
+
+      const files = attachments?.map(promptFileInput)
+
+      const knowledgeSync = responseStyleInstruction
+        ? responseStyleInstruction.then((style) => syncSessionKnowledge(currentSessionDirectory, targetSessionId, style, capturedRuntimeKey)).catch(() => undefined)
+        : undefined
+
+      const historyIdentity = createInputHistoryIdentity(
+        capturedRuntimeKey,
+        currentSessionDirectory ?? '',
+        targetSessionId || '',
+      )
+      const historySubmissions = options?.historySubmissions
+      const appendSubmissions = historyIdentity && historySubmissions?.length
+        ? () => useInputHistoryStore.getState().appendSubmissions(historyIdentity, historySubmissions)
+        : undefined
+
+      const routed = await routeMessage({
+        runtimeKey: capturedRuntimeKey,
+        sessionId: targetSessionId || "",
+        directory: currentSessionDirectory,
+        content,
+        providerID,
+        modelID,
+        variant,
+        inputMode,
+        files,
+        appendSubmissions,
+        delivery: options?.delivery,
+        expectedLeafId: options?.expectedLeafId,
+        skills: options?.skills,
+        metadata: options?.metadata,
+        displayText: options?.displayText,
+        ready: knowledgeSync,
+        beforeSend: options?.progress?.requestLeaving,
+        onMessageMinted: options?.progress?.messageMinted,
+        additionalParts: additionalParts?.map((p) => ({
+          text: p.text, modelText: p.modelText,
+          synthetic: p.synthetic,
+          metadata: p.metadata,
+          files: p.attachments?.map(promptFileInput),
+        })),
+      })
+      if (targetSessionId) options?.onSent?.({ route: routed, sessionId: targetSessionId })
+      if (routed !== "shell" && options?.recordEffort && isCurrentRuntimeInstance()) {
+        rememberEffort(providerID, modelID, variant ?? null, effortRevision)
+      }
+      if (routed !== "shell" && targetSessionId && isCurrentRuntimeInstance()) {
+        const selections = useSelectionStore.getState()
+        const pick = selections.getSessionModelPick(targetSessionId)
+        if (!pick || (pick.providerId === providerID && pick.modelId === modelID)) {
+          selections.saveSessionModelSelection(targetSessionId, providerID, modelID)
+        }
+        settleModelPick?.()
+      }
+      void resumeAfterSend?.().catch(console.warn)
+    })()
+  },
+
+  createSession: (title, directoryOverride, metadata, selection) =>
+    createSessionWithDraftLifecycle(title, directoryOverride, metadata, undefined, selection),
+
+  deleteSession: async (id, options) => deleteSessionAction(id, options),
+
+  deleteSessions: async (ids, options) => {
+    const result = await deleteSessionsAction(ids, options)
+
+    return result
+  },
+
+  archiveSession: (id) => archiveSessionAction(id),
+
+  archiveSessions: (ids, options) => archiveSessionsAction(ids, options),
+
+  unarchiveSession: (id) => unarchiveSessionAction(id),
+
+  unarchiveSessions: (ids, options) => unarchiveSessionsAction(ids, options),
+
+  updateSessionTitle: async (sessionId, title) => {
+    await updateSessionTitleAction(sessionId, title)
+  },
+
+  revertToMessage: async (sessionId, messageId) => {
+    await revertToMessageAction(sessionId, messageId, { refresh: true })
+  },
+
+  handleSlashUndo: async (sessionId) => {
+    const messages = getSyncMessages(sessionId)
+    const sessions = getSyncSessions()
+    const currentSession = sessions.find((s) => s.id === sessionId)
+
+    const userMessages = messages.filter((m) => m.role === "user")
+    if (userMessages.length === 0) return
+
+    const revertToId = currentSession?.revert?.messageID
+    let targetMessage: typeof messages[number] | undefined
+    if (revertToId) {
+      const revertIndex = revertedUserMessageIndex(messages, userMessages, revertToId)
+      targetMessage = revertIndex > 0 ? userMessages[revertIndex - 1] : undefined
+    } else {
+      targetMessage = userMessages[userMessages.length - 1]
+    }
+
+    if (!targetMessage) return
+
+    const targetParts = getSyncParts(targetMessage.id)
+    const textPart = targetParts.find((p: Part) => p.type === "text") as TextPart | undefined
+    const preview = textPart?.text
+      ? String(textPart.text).slice(0, 50) + (textPart.text.length > 50 ? "..." : "")
+      : "[No text]"
+
+    await get().revertToMessage(sessionId, targetMessage.id)
+
+    const { toast } = await import("sonner")
+    const { useI18nStore, formatMessage } = await import("@/lib/i18n/store")
+    const { dictionary } = useI18nStore.getState()
+    toast.success(formatMessage(dictionary, "chat.revert.toast.undo", { preview }))
+  },
+
+  handleSlashRedo: async (sessionId) => {
+    const sessions = getSyncSessions()
+    const currentSession = sessions.find((s) => s.id === sessionId)
+    const revertToId = currentSession?.revert?.messageID
+    if (!revertToId) return
+
+    await refetchSessionMessages(sessionId)
+    const messages = getSyncMessages(sessionId)
+    const userMessages = messages.filter((m) => m.role === "user")
+    const revertIndex = revertedUserMessageIndex(messages, userMessages, revertToId)
+    const targetMessage = revertIndex >= 0 ? userMessages[revertIndex + 1] : undefined
+
+    if (targetMessage) {
+      await get().revertToMessage(sessionId, targetMessage.id, { skipRedoPush: true })
+      const { toast } = await import("sonner")
+      const { useI18nStore, formatMessage } = await import("@/lib/i18n/store")
+      const { dictionary } = useI18nStore.getState()
+      toast.success(formatMessage(dictionary, "chat.revert.toast.redo"))
+    }
+  },
+
+  forkAfterMessage: async (sessionId, messageId, options) => {
+    const existingSession = getSyncSessions().find((s) => s.id === sessionId)
+    if (!existingSession) return
+
+    try {
+      await forkAfterMessageAction(sessionId, messageId, options)
+
+      const { toast } = await import("sonner")
+      toast.success(`Forked from ${existingSession.title}`)
+    } catch (error) {
+      console.error("Failed to fork session:", error)
+      const { toast } = await import("sonner")
+      toast.error("Failed to fork session")
+    }
+  },
+
+  createSessionFromAssistantMessage: async (source, execution) => {
+    if (!source.sessionId) return
+    if (!execution?.instructions?.trim()) return
+    const assistantPlanText = source.text
+    if (!assistantPlanText.trim()) return
+
+    const sourceDirectory = normalizePath(source.directory)
+    if (!sourceDirectory) {
+      throw new Error("Source session directory is unavailable")
+    }
+    const sourceWorktreeMetadata = get().worktreeMetadata.get(source.sessionId)
+
+    const providerID = execution.providerID || useSelectionStore.getState().lastUsedProvider?.providerID
+    const modelID = execution.modelID || useSelectionStore.getState().lastUsedProvider?.modelID
+
+    if (!providerID || !modelID) return
+
+    let sessionDirectory: string | null = sourceDirectory
+    let createdWorktree: WorktreeMetadata | null = null
+    let createdWorktreeProject: { id: string; path: string } | null = null
+
+    if (execution.createWorktree) {
+      const projects = useProjectsStore.getState().projects
+      const project = resolveProjectForSessionDirectory(
+        projects,
+        get().availableWorktreesByProject,
+        sourceWorktreeMetadata?.projectDirectory ?? null,
+      ) ?? resolveProjectForSessionDirectory(
+        projects,
+        get().availableWorktreesByProject,
+        sourceDirectory,
+      )
+      if (!project?.path) {
+        throw new Error("Project is not registered in Pialo")
+      }
+
+      const [branchNameModule, configModule, trustModule, createModule] = await Promise.all([
+        import("@/lib/git/branchNameGenerator"),
+        import("@/lib/pialoConfig"),
+        import("@/lib/sharedTrustConfirmation"),
+        import("@/lib/worktrees/worktreeCreate"),
+      ])
+      const branchName = branchNameModule.generateBranchName()
+      createdWorktreeProject = { id: project.id, path: project.path }
+      const setupCommands = await trustModule.resolveWorktreeSetupCommands(createdWorktreeProject)
+      createdWorktree = await createModule.createWorktreeWithDefaults(createdWorktreeProject, {
+        preferredName: branchName,
+        mode: "new",
+        branchName,
+        worktreeName: branchName,
+        setupCommands,
+        returnAfterDirectoryCreated: true,
+      })
+      sessionDirectory = normalizePath(createdWorktree.path)
+      if (!sessionDirectory) {
+        throw new Error("Worktree create missing name/path")
+      }
+      if (await configModule.getWorktreeSetupWaitEnabled(createdWorktreeProject)) {
+        await waitForWorktreeBootstrap(sessionDirectory)
+      }
+      sessionDirectory = await resolveCreatedWorktreeStartDirectory(createdWorktreeProject, createdWorktree)
+    }
+
+    const session = await get().createSession(undefined, sessionDirectory)
+    if (!session) {
+      if (createdWorktree && createdWorktreeProject) {
+        const { removeProjectWorktree } = await import("@/lib/worktrees/worktreeManager")
+        await removeProjectWorktree(createdWorktreeProject, createdWorktree, { deleteLocalBranch: true }).catch(() => undefined)
+      }
+      throw new Error("Failed to create session")
+    }
+
+    if (createdWorktree) {
+      get().setWorktreeMetadata(session.id, {
+        ...createdWorktree,
+        kind: "standard",
+      }, sessionDirectory)
+      useDirectoryStore.getState().setDirectory(sessionDirectory, { showOverlay: false })
+    }
+
+
+    await get().sendMessage(
+      composeForkSessionMessage(execution.instructions, assistantPlanText),
+      providerID,
+      modelID,
+      undefined,
+      undefined,
+      execution.variant || undefined,
+      undefined,
+      { sessionId: session.id },
+    )
+  },
+
+  getSessionsByDirectory: (directory) => {
+    const nd = normalizePath(directory)
+    if (!nd) return []
+    const sessions = getAllSyncSessions()
+    return sessions.filter((s) => resolveDirectoryKey(s) === nd)
+  },
+
+  getDirectoryForSession: (sessionId) => {
+    const selected = sessionId === get().currentSessionId ? get().currentSessionDirectory : null
+    const resolved = resolveSessionDirectory(
+      sessionId,
+      (sid) => get().worktreeMetadata.get(sid),
+      selected,
+    )
+    if (resolved) return resolved
+    const globalStore = useGlobalSessionsStore.getState()
+    const globalSession = [...globalStore.activeSessions, ...globalStore.archivedSessions]
+      .find((s) => s.id === sessionId)
+    if (globalSession) return resolveGlobalSessionDirectory(globalSession)
+    return null
+  },
+
+  getLastUserChoice: (sessionId) => {
+    const directory = get().getDirectoryForSession(sessionId) ?? undefined
+    const messages = getSyncMessages(sessionId, directory)
+    const choice = findLatestUserModelChoice(
+      messages,
+      (messageId) => getSyncParts(messageId, directory),
+    )
+    if (!choice) {
+      return null
+    }
+    return {
+      providerID: choice.providerID,
+      modelID: choice.modelID,
+      variant: choice.variant,
+    }
+  },
+
+  debugSessionMessages: async (sessionId) => {
+    const msgs = getSyncMessages(sessionId)
+    const sessions = getSyncSessions()
+    const session = sessions.find((s) => s.id === sessionId)
+    console.log(`Debug session ${sessionId}:`, {
+      session,
+      messageCount: msgs.length,
+      messages: msgs.map((m) => ({
+        id: m.id,
+        role: m.role,
+        tokens: m.role === "assistant" ? m.tokens : undefined,
+      })),
+    })
+  },
+
+  pollForTokenUpdates: () => {
+    // Handled by sync system's SSE stream
+  },
+
+  adoptAuthoritativeSessionDirectory: (sessionId) => {
+    const target = sessionId ?? get().currentSessionId
+    if (!target || target !== guessedSelectionSessionId) return
+    if (target !== get().currentSessionId) return
+
+    const authoritative = getAuthoritativeSessionDirectory(target)
+    if (!authoritative) return
+
+    guessedSelectionSessionId = null
+    if (authoritative !== get().currentSessionDirectory) {
+      set({ currentSessionDirectory: authoritative })
+    }
+    setActiveSession(authoritative, target)
+    writeRuntimeSessionMemory(runtimeMemoryKey(), { sessionId: target, directory: authoritative })
+  },
+
+  setSessionDirectory: (sessionId, directory) => {
+    const normalized = normalizePath(directory)
+    if (sessionId === guessedSelectionSessionId) {
+      guessedSelectionSessionId = null
+    }
+    if (sessionId === get().currentSessionId) {
+      if (normalized && !isSessionAdmitted(normalized)) {
+        get().setCurrentSession(null)
+        get().setCurrentSession(sessionId, normalized)
+        return
+      }
+      const moved = normalized !== get().currentSessionDirectory
+      set({ currentSessionDirectory: normalized })
+      setActiveSession(normalized ?? "", sessionId)
+      writeRuntimeSessionMemory(runtimeMemoryKey(), { sessionId, directory: normalized })
+      if (moved && normalized && !useConfigStore.getState().providersLoaded) {
+        useDirectoryStore.getState().setDirectory(normalized, { showOverlay: false })
+        piClient.setDirectory(normalized)
+      }
+    }
+  },
+}))
+
+const lastPersistedWorktreeSerializedByRuntime = new Map<string, string>()
+useSessionUIStore.subscribe((state, prev) => {
+  if (state.availableWorktreesByProject !== prev.availableWorktreesByProject) {
+    const runtimeKey = runtimeMemoryKey()
+    const serialized = JSON.stringify([...state.availableWorktreesByProject.entries()])
+    if (serialized !== lastPersistedWorktreeSerializedByRuntime.get(runtimeKey)) {
+      lastPersistedWorktreeSerializedByRuntime.set(runtimeKey, serialized)
+      persistWorktreeTopology(runtimeKey, state.availableWorktreesByProject)
+    }
+  }
+})

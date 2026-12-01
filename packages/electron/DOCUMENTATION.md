@@ -1,0 +1,142 @@
+# Desktop shell
+
+## Ownership
+
+Electron owns native windows, privileged IPC, desktop host credentials, SSH and tunnel lifecycle, and startup and shutdown of the in-process server. The server hosts the Pi agent runtime. Shared UI and runtime selection belong to `packages/ui`. The server and relay tunnel client belong to `packages/web`. Build and release constraints live in [scripts/DOCUMENTATION.md](scripts/DOCUMENTATION.md). Commands and platform setup live in [README.md](README.md).
+
+## Invariants
+
+### Startup and storage
+
+- `entry.mjs` and `early-startup.mjs` stay small enough to paint the splash before importing the main process and server graph. Electron delays `ready` until the entry graph finishes evaluating. Both bundles share one runtime instance of `early-startup.mjs`, including its window handoff and startup clock.
+- Splash readiness has a deadline. A renderer that never becomes ready cannot prevent backend startup. Closing the early window records quit intent so main cannot recreate it during adoption.
+- Splash load rejection is harmless when backend resolution navigates the window to the application before the splash finishes loading.
+- One launch resolves startup once. Window requests and buffered launch events wait for that resolution because a second server initialization can replace process-global listener state even when binding fails. Port selection precedes server initialization for the same reason. Serverless background launches probe again when a window eventually opens.
+- The login-shell environment resolves before the backend is imported or shell-provided flags are read. Finder launches have a minimal PATH. Concurrent callers share the probe, including failure and fallback, so a missing shell is attempted once. Probe output is parsed only after its final marker because shell startup banners can corrupt the first environment entry.
+- Desktop-injected server variables are set before importing the server and recorded through `assignInjectedEnv`, so terminal and agent shells can exclude them from startup services. The backend skips a duplicate shell snapshot except on Windows, where its registry-based snapshot contains more than the desktop PATH loader.
+- Settings writes use atomic replacement and main-process read-modify-write operations are serialized across awaits. A rejected mutator leaves the queue usable. Only newly created settings directories receive tightened permissions; existing administrator permissions and ACLs survive.
+- Theme intent takes precedence over the last resolved variant. System mode continues following the OS. Desktop-scoped preferences override base preferences, which override legacy settings. Stored splash colours are validated again when read because they enter a trusted page's CSS, including values persisted before validation existed.
+- Splash defaults match the web loading page and the native frame uses the opening theme's background, so startup does not flash a different appearance. Persisted nested splash colours retain the legacy flat-key fallback.
+- Compile-cache failure cannot prevent startup. Cache pruning is confined to the known userData cache root and proceeds only when Node's active directory is its direct child. The cache environment never leaks into user tools. Cache flushing runs off the startup path because it writes synchronously.
+
+### Windows and navigation
+
+- App windows use the unsandboxed ESM preload with context isolation and Node integration disabled. Enabling the sandbox breaks that preload and removes the desktop bridge.
+- Native macOS control positions change together with the shared UI header. The plain hidden titlebar avoids the extra inset of `hiddenInset`; accepting the first mouse event lets a background window's controls work on the first click.
+- Revealing a live window preserves its renderer and navigation. macOS app activation precedes window restore/show/focus so the window can come forward from a backgrounded app. Native visibility events remain necessary when background throttling keeps Chromium's Page Visibility state visible.
+- Window runtime state and credentials belong to each window. Additional windows receive their own runtime bootstrap.
+- Runtime identity reported by the current document wins over a window's creation-time host tag. The tag applies only before the first report; an unresolvable reported key claims no host. Committed navigation away from the app clears the reported identity, because a merely started navigation may still leave the current document in place.
+- Session links and notification clicks target one owning-runtime window. Broadcasting navigation changes unrelated windows. Reported live matches take precedence over booting windows. Forwarded notifications use the shell's current host identity and discard nested payload copies that could overwrite that identity during a later normalization pass.
+- A host id from a deep link is always prefixed with `host:` so it cannot impersonate a URL runtime key. Runtime URL normalization stays aligned with the shared UI. Opaque custom-scheme origins never identify saved HTTP hosts.
+- A newly loaded document receives queued session links only once its listener asks for them. Document load alone proves no listener exists; remote documents that never ask use the bounded fallback. Fresh windows receive queued links rather than immediate events.
+- Host links open through the host-window route, which supplies runtime state and credentials. A bare Electron window on a host URL cannot authenticate or render desktop chrome correctly. Same-instance session links use the current window; arbitrary app links do not create bare windows.
+- Menu shortcuts require one representable accelerator and a modifier for ordinary typing keys. Function keys can stand alone. An explicitly unassigned shortcut disables its menu accelerator.
+- Native menu actions take one delivery path: preload already fans IPC events into listeners and DOM events. Customizable renderer-owned bindings show hints without registering a duplicate native accelerator. Session navigation menu items have no extra Alt+arrow binding because those keys belong to other views too.
+- Native Copy writes to the focused web contents, including undocked DevTools. The extra app copy event requires exact identity with a live app document. Link-copy handler replacement preserves the dependency's menu item identity and translations, and failures never log clipboard data or raw native errors.
+- Linux terminal entries receive a directory through a path field code or a known working-directory option; URI field codes and arbitrary positional arguments cannot safely substitute for those. Inherited cwd covers newly started processes, but single-instance terminals need an explicit directory argument. The generic terminal choice tries the configured default first, while an explicitly chosen app tries its own entry first.
+- Terminal discovery inspects forwarded launcher files without executing them. An early nonzero exit advances the launch chain. App matching drops names that normalize to empty strings because every string contains the empty string, and icon lookup prefers hicolor and mid-sized PNGs usable without SVG tooling.
+- AppImage launcher integration writes its icon before publishing the desktop entry because GNOME reads the entry immediately. Only app-marked entries are managed; user-hidden entries and third-party integration retain ownership. Installed package entries take precedence over an AppImage user entry, which would otherwise shadow them.
+- Hiding during a macOS full-screen transition preserves the latest visibility intent. A queued full-screen exit still completes after an explicit show; restoration waits for that exit. Hide/toggle can restore full screen, while close discards restoration. Early entry remains limited by Electron's lack of a public entry-start signal.
+- Minimize remains a normal taskbar or Dock minimize. Close participates in tray background mode. macOS activation restores the last live app window before creating another main window.
+
+### Privilege and host boundaries
+
+- Main enforces per-command local-sender gates even though the desktop IPC bridge and shell identity are exposed to remote app pages. Remote-safe commands carry only their permitted window and host-switching capabilities. Filesystem, process, dialog, clipboard selection, local runtime identity, and tunnel-listener capabilities stay local-only.
+- Main and preload agree on the exact local and development HMR origins. Local home paths reveal usernames and are irrelevant to remote workspaces. A remote host switcher may read the local server's origin, but local credentials and machine information remain behind their separate gates.
+- Packaged runtime values are returned only to an app window's top frame through checked IPC. Scheme requests cannot identify the requesting frame, so shared scheme responses contain no credentials. Relative runtime API requests fail closed because the scheme cannot determine the owning window or host.
+- Empty startup headers remain unexposed until resolved: contextBridge globals are read-only and would otherwise block the real headers. Boot outcomes stay writable through the main-world initialization script so later host navigation can refresh them. Safe-start state is read synchronously before application scripts restore a crashing layout, and the splash never consumes it.
+- Persisted desktop identity deduplicates re-authentication on remote servers. Remote connections use the ordinary desktop client kind; only this machine's embedded server, including its own LAN interfaces on the listening port, receives desktop-local privileges. Display metadata never determines authorization.
+- Host storage retains both direct and relay transports so renderer-selected direct addresses remain trusted. Relay public keys are checked at storage time; one-time pairing grants are never persisted. Relay-capable windows bootstrap local UI and let the renderer choose transport, because a failed direct leg does not make the relay unreachable.
+- Connect links require explicit consent before storing credentials or changing the destination of API traffic. Confirmed pairing and relay activation run in the main renderer, which owns the E2EE client. The queue hands one-time secrets only to that renderer.
+- Remote pages receive saved-host metadata without any host's tokens or authentication headers. Saved-host update commands accept a host id and obtain credentials and destination from storage, so a caller cannot redirect a token. Host URL path prefixes survive authentication requests.
+- Returning a remote-served page to Local reloads the Local UI because local CORS and token ownership do not permit that page to switch in place. That navigation is not awaited by the page it replaces.
+- External URL validation in main remains aligned with the shared UI scheme exclusions. Arbitrary filesystem reads additionally resolve beneath home or temporary directories and reject known credential paths, even for a compromised local renderer.
+- HTML previews run in opaque-origin frames. Main confines preview navigation to its grant. Only an empty direct child of the app qualifies for initial preview or PDF loading.
+- Packaged extension hooks redirect only whitelisted host packages, and only for files under the agent's `extensions` directory or a trusted project `.pi/extensions` directory. The hook never loads a file. Pi has already decided to evaluate the importing module.
+- Every redirected import points at the host's resolved `app.asar` URL. A second physical copy of Pi or TypeBox would create a second module instance and break `defineTool` and schema identity.
+- `@earendil-works/pi-ai` and `pi-ai/compat` keep Pi's extension-view URL, which adds TypeBox's `Type` for extensions written against the earlier exports.
+
+### Renderer diagnostics
+
+- Device switches live in `<userData>/renderer-diagnostics.json`, never in `settings.json`, so the server's `PUT /api/config/settings` cannot change them. Missing, unreadable or non-boolean values mean off. Automatic heap snapshots need continuous diagnostics on, and a failed write keeps the last valid settings.
+- Capture eligibility is decided in main from the window's connection record: the local embedded server only, in the top frame of an app document. A direct, SSH or relay target, an unknown target, a subframe or a remote document never qualifies, whatever the page URL or a renderer-reported runtime key says.
+- A renderer process that showed a remote target cannot produce a full heap snapshot until a later local process is confirmed. Eligibility is tied to `webContents.id`, the OS pid, its creation time and the document generation.
+- `switchRuntimeEndpoint()` revokes through synchronous IPC before it changes the endpoint. Main navigation, process exit and window close revoke the same way, and revocation invalidates in-flight captures before the next target loads.
+- Continuous diagnostics samples `app.getAppMetrics()` every 3 seconds and records only the main process, the GPU process and renderer processes that hold a current capture grant. The log keeps two 5 MiB files, drops new periodic metrics while 256 KiB is queued, and records the dropped count once writing recovers.
+- Heartbeats arrive every 2 seconds from the local document. A visible handshaken renderer that is silent for 8 seconds records one stall and may request a platform sample; a hidden one records background state instead. Navigation, process loss, sleep, resume and a hidden then visible window all clear the old heartbeat before stall inference resumes.
+- 诊断开启时，本地页面的心跳会提前连接调试器，因为卡死后启用调试器可能无法完成。卡死采样先记录打包脚本的调用栈，再恢复页面并采集系统样本。调用栈只写入现有诊断日志，包含打包文件名和行列号，不包含函数名、变量、参数或其他脚本的地址。若调试器已被占用或两秒内未完成，跳过调用栈，系统采样仍照常执行。堆快照、授权撤销或关闭诊断时释放调试器。
+- One capture runs at a time. A heap snapshot may hold at most 1 GiB and two completed files remain; a system sample may hold 8 MiB and three remain; all managed dumps stay under 2 GiB beside a 64 MiB free-space reserve. Data is written to an exclusive `.partial` file and renamed only after the stream finishes with a still-current grant. A queue above 4 MiB, a timeout, a size limit or a revocation ends the capture and removes its partial file.
+- A manual heap snapshot needs only current window eligibility and works with continuous diagnostics off. Automatic snapshots additionally need the setting, three consecutive heartbeats at or above 512 MiB, a latest heartbeat under 4 seconds old, and a free 15-minute global cooldown; the same process must fall below the threshold before it can trigger again.
+- macOS system sampling runs `/usr/bin/sample <pid> 2 -file /dev/stdout`, times out after 10 seconds, keeps 3 minutes between samples for one process, and preempts an in-flight heap snapshot. Other platforms report unsupported.
+
+### Shutdown, updates, and SSH
+
+- Every exit path flushes renderer caches, session cookies, and Chromium storage before `app.exit()`, which skips unload handlers. Signals use the same backend teardown as confirmed quit so managed children are not orphaned.
+- The in-process server gets its bounded stop before Electron exits. It owns terminals, Pi sessions, and other services. Update installation bounds all cleanup, including SSH, while preserving the backend's own grace period.
+- One pending update installation owns exit until handoff or failure. Duplicate restart clicks join it. Quit/install flags are set only after backend shutdown succeeds, so closing a window cannot bypass unfinished installation. The IPC result remains pending until quit or an installer error; failure after shutdown relaunches the current version because the embedded server cannot restart in place.
+- The installer error grace period starts after cleanup. Linux package installation detaches the updater error listener because an unrelated check failure during an administrator prompt must not relaunch beneath the running install. Ordinary relaunch defers until its IPC reply can flush; the dev launcher owns dev relaunches and keeps HMR alive.
+- Checks preserve downloaded state for the same version and preserve pending state on feed failure. Only authoritative no-update clears it. The pending record is assigned before fetching notes because download completion can arrive during that await. Cached download completion is authoritative even without an event; an older download never marks a newer record ready.
+- Channel switches wait for the entire prior check, including GitHub fallback, before changing the shared feed. A mirror failure backs off for subsequent checks and downloads, and each running check keeps its own source identity. A missing Stable mirror feed is failure; an unpublished platform feed with no pending package remains no-update.
+- Canary defaults to its own feed unless the user chooses another channel. Stable after Canary permits the explicit downgrade, including package-manager downgrade flags; release builds do not downgrade. Changing channel discards the other channel's pending record.
+- SSH setup searches home-installed tools and nvm explicitly because login shells omit interactive PATH setup. Installs use a user-owned prefix to avoid root-owned global directories. Existing Pialo installs are selected by version because an older PATH entry can shadow a fresh user-prefix install; nvm npm needs its sibling Node on PATH.
+- SSH commands that do not consume stdin close it because Windows ssh.exe can hang with an open pipe. Askpass delegates prompts it cannot show to the user's configured helper. Raw SSH history stays in main and is classified before IPC; password-bearing probes are never logged because the remote shell can echo them.
+- The remote CLI registry is authoritative for running servers. Registry failure is not an empty result. Reuse requires the intended password policy, version, and bind address; public system information alone proves no authentication. A responding server with another password remains untouched. Only CLI-owned daemons may be replaced, and an adopted daemon follows the instance's keep-running policy.
+- Network-published SSH servers require a password. Bind changes are checked in both directions so disabling publication cannot leave an old all-interface daemon running. A pinned port must be freed before replacement; unregistered pinned-port servers still receive the reuse probe. Daemon stop uses CLI lifecycle ownership because the HTTP shutdown endpoint requires UI authentication.
+- Default SSH startup opens its tunnel before probing the host entry, with a deadline and teardown on failure. A timed-out attempt is disconnected so it cannot later appear connected after Local fallback.
+- A reachable local SSH tunnel is sufficient evidence of liveness when no tracked forwarding process exists. ControlMaster probing is necessary only when that tunnel is unreachable.
+- Diagnostics persist the embedded server's console output through electron-log. Startup target diagnostics log origins only because paths and queries can contain credentials.
+- Renderer recovery counts crashes in a row, drops the saved layout on its safe-start reload, and eventually stops reloading. A short per-minute reload budget can reset between repeated layout-induced crashes and loop indefinitely; settings and the active chat remain intact.
+- Packaged HTML bypasses cache because it names versioned assets; otherwise a newly installed app can keep loading the previous UI. HMR startup clears HTTP cache because regenerated dependency filenames can change under the same immutable cache key. V8 bytecode caching remains independent of that HTTP cache.
+- Unpackaged Dock branch badges take precedence over unread counts so worktree copies remain distinguishable. The window's development tape ignores pointer input and is reapplied on document readiness because inserted CSS lasts only until reload.
+
+## Decisions
+
+### Why asynchronous discovery and not synchronous subprocess scans
+
+Installed-app discovery shares in-flight scans and awaits bounded subprocess lookups. Synchronous candidate-by-candidate lookups freeze the main event loop, and an unbounded lookup can keep every later scan waiting until restart; discovery cache versions change when result shape or matching semantics change.
+
+### Why a small renderer young generation
+
+Streaming turns create short-lived objects, and macOS compression keeps the renderer's peak footprint charged after V8 returns memory. The 4 MB semi-space cap reduces that retained footprint; an explicit command-line V8 configuration still wins for measurement.
+
+### 菜单栏图标为什么保持静态
+
+macOS 启动时创建菜单栏项目，供用户查看会话活动和打开应用。旧版本保存的关闭值在启动时忽略。
+
+持续更换图标会占用 Electron 主进程和 WindowServer 的 CPU。顶栏图标仅随未读状态切换，运行和重试状态显示在菜单和提示文字中。macOS 通过模板图标应用系统颜色。Linux 托盘图标限制在面板尺寸内，避免 StatusNotifier 丢弃过大的图标。
+
+### Why native menu refresh follows content signatures
+
+Tray live state belongs to the renderer and the native controller owns presentation. A signature of menu-affecting data avoids rebuilding native menus for unchanged snapshots without serializing images or handlers; native menu lifecycle events also cover keyboard opening for quota refresh.
+
+### Why the desktop shell ships no agent runtime
+
+The Pialo server hosts the Pi agent runtime in its own process. Desktop starts and stops that server and stages no agent executable. A bundled runtime would duplicate what the web package owns and add a second version to verify on every platform.
+
+### Why renderer diagnostics settings are a device file and not shared settings
+
+The switches authorize raw heap snapshots and macOS system samples on this machine, so they must not travel with a server profile or be writable through `/api/config/settings`. A separate `renderer-diagnostics.json` under userData, written with the same atomic replacement as `settings.json`, keeps the authorization local and leaves the shared registry and server whitelist unchanged. The cost is a second settings surface owned by the desktop shell.
+
+### Why capture eligibility is re-resolved at request time and not trusted from a page
+
+A packaged window keeps the `pialo-ui://app` document while it talks to a remote server, and a renderer can report any runtime key. Neither says which machine the captured memory belongs to. Main therefore resolves the target from its own host records at request time and checks the frame and process, and a renderer that ever showed remote content stays barred from raw snapshots until a new local process confirms the document.
+
+### Why one capture runs at a time
+
+A heap snapshot and a system sample both read a live renderer and both write large files. Running them together would multiply the stop-the-world pause and compete for the same disk budget. The single slot makes the busy answer explicit and lets a stall sample cancel the heap snapshot before it starts. The cost is that a manual snapshot during a platform sample reports busy.
+
+### 为什么调试器在心跳时提前连接而不是等卡死后
+
+渲染进程卡死后，主进程再发起 `Debugger.attach` 可能一直等不到响应，调用栈就永远拿不到。诊断开启时，本地页面的心跳先连接调试器并启用 `Debugger`：卡死采样只需要 `Debugger.pause`，暂停由浏览器进程直接中断渲染进程。代价是调试器在诊断期间保持连接，因此堆快照、DevTools 打开、导航、进程退出、授权撤销和关闭诊断都会释放它，避免与用户自己的调试会话或后续捕获冲突。调用栈只保留打包脚本的文件名和行列号，因为函数名、参数和局部变量会把对话内容带进诊断日志。
+
+### Why dumps publish from a partial file and re-check the grant after renaming
+
+The final name is the promise that the file is complete and belongs to this machine. A slow disk, a timeout, a navigation or a renderer switch can end the capture while chunks are still arriving. Writing to `.partial` keeps incomplete data out of the directory, and checking the grant before the rename and again after it lets a revocation during the rename remove the final file rather than leave a snapshot of a former target.
+
+### Why automatic heap snapshots wait for three high heartbeats
+
+A single high reading follows a garbage-heavy reply and would snapshot healthy windows. Three consecutive readings at or above 512 MiB, each within 4 seconds of the decision, describe a sustained heap, and the 15-minute cooldown bounds the cost of a wrong call. The threshold is a first-round value to calibrate against the idle, streaming and session-switch runs.
+
+### Why packaged extension imports resolve through the archive URLs
+
+Extensions run inside the app and may call native `import()` or `createRequire()`. Mapping the whitelisted names to the host's `app.asar` URL keeps one Pi and one TypeBox instance. The hook checks the current Pi agent directory and the saved Pi resource trust grant for project extensions at resolution time.

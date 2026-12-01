@@ -1,0 +1,291 @@
+import React from 'react';
+import { useI18n } from '@/lib/i18n';
+import { useGitStore } from '@/stores/useGitStore';
+import { useRuntimeAPIs } from '@/hooks/useRuntimeAPIs';
+import { useNestedGitDirectory } from '@/hooks/useNestedGitDirectory';
+import { useWorktreeBootstrapPending } from '@/hooks/useWorktreeBootstrapPending';
+import { runBackgroundNetworkTask } from '@/lib/background-network';
+import { useSessionMessages } from '@/sync/sync-context';
+import { useContextWindowLimits } from '@/hooks/useContextWindowLimits';
+import { useUIStore } from '@/stores/useUIStore';
+import { useProjectsStore } from '@/stores/useProjectsStore';
+import { resolveProjectForSessionDirectory } from '@/lib/projectResolution';
+import { useSessionUIStore } from '@/sync/session-ui-store';
+import { sessionEvents } from '@/lib/sessionEvents';
+import { normalizePath } from '@/lib/pathNormalization';
+import { computeContextUsage, computeLastReplyCacheHit, formatContextTokens } from './contextUsage';
+import { formatCost } from './subagentCost';
+import { useSubagentCostRollup } from './useSubagentCostRollup';
+import {
+  WorkStatusCallout,
+  WorkStatusMeter,
+  WorkStatusNote,
+  WorkStatusRow,
+  WorkStatusSection,
+  WorkStatusValue } from './WorkStatusPrimitives';
+import { useReportWorkStatusPresence } from './presenceContext';
+import { DiffCount } from '@/components/ui/diff-count';
+
+type Props = {
+  sessionId: string | null;
+  directory: string | null;
+  showSession: boolean;
+  showRepository: boolean;
+  children: (sections: { session: React.ReactNode; repository: React.ReactNode }) => React.ReactNode;
+};
+
+const formatPercent = (percent: number): string => `${Math.min(percent, 999).toFixed(1)}%`;
+const UNKNOWN_PERCENT = '\u2014';
+
+const resolveUsageTone = (percent: number): 'safe' | 'warn' | 'critical' => (
+  percent >= 80 ? 'critical' : percent >= 50 ? 'warn' : 'safe'
+);
+
+export const WorkStatusPrimaryGroup: React.FC<Props> = ({ sessionId, directory, showSession, showRepository, children }) => {
+  const { t } = useI18n();
+  const { git } = useRuntimeAPIs();
+  const ensureStatus = useGitStore((state) => state.ensureStatus);
+  const fetchStatus = useGitStore((state) => state.fetchStatus);
+  const clearDiffCache = useGitStore((state) => state.clearDiffCache);
+
+  const repositoryDirectory = directory;
+  const { gitDirectory } = useNestedGitDirectory(repositoryDirectory, { enabled: showRepository });
+
+  const gitStatus = useGitStore(
+    React.useCallback(
+      (state) => (gitDirectory ? state.directories.get(gitDirectory)?.status ?? null : null),
+      [gitDirectory],
+    ),
+  );
+
+  const worktreeCreationPending = useWorktreeBootstrapPending(gitDirectory);
+  const [postBootstrapRefreshDirectory, setPostBootstrapRefreshDirectory] = React.useState<string | null>(null);
+  const awaitingPostBootstrapStatus = postBootstrapRefreshDirectory !== null
+    && postBootstrapRefreshDirectory === gitDirectory;
+
+  React.useEffect(() => {
+    if (!showRepository || !gitDirectory || !git) return;
+    if (worktreeCreationPending) {
+      setPostBootstrapRefreshDirectory(gitDirectory);
+      return;
+    }
+    if (awaitingPostBootstrapStatus) {
+      let cancelled = false;
+      void runBackgroundNetworkTask(() => fetchStatus(gitDirectory, git, {
+        force: true,
+        silent: true,
+        throwOnError: true,
+      }))
+        .then(() => {
+          if (!cancelled) {
+            setPostBootstrapRefreshDirectory((current) => (current === gitDirectory ? null : current));
+          }
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+    void runBackgroundNetworkTask(() => ensureStatus(gitDirectory, git));
+  }, [gitDirectory, git, ensureStatus, fetchStatus, showRepository, worktreeCreationPending, awaitingPostBootstrapStatus]);
+
+  React.useEffect(() => {
+    if (!showRepository || !gitDirectory || !git) return;
+    return sessionEvents.onGitRefreshHint((hint) => {
+      if (normalizePath(hint.directory) !== normalizePath(gitDirectory)) return;
+      if (hint.paths?.length) {
+        clearDiffCache(gitDirectory, hint.paths);
+      }
+      void fetchStatus(gitDirectory, git, { silent: true });
+    });
+  }, [clearDiffCache, gitDirectory, fetchStatus, git, showRepository]);
+
+  const branch = gitStatus?.current?.trim() || null;
+
+  const nestedRepoLabel = React.useMemo(() => {
+    if (!repositoryDirectory || !gitDirectory || gitDirectory === repositoryDirectory) return null;
+    const rootPrefix = `${repositoryDirectory}/`;
+    return gitDirectory.startsWith(rootPrefix) ? gitDirectory.slice(rootPrefix.length) : gitDirectory;
+  }, [gitDirectory, repositoryDirectory]);
+
+  const availableWorktreesByProject = useSessionUIStore((state) => state.availableWorktreesByProject);
+  const projectLabel = useProjectsStore(
+    React.useCallback((state) => {
+      const project = resolveProjectForSessionDirectory(
+        state.projects,
+        availableWorktreesByProject,
+        directory,
+      );
+      if (!project) return null;
+      return project.label?.trim()
+        || project.path.split('/').filter(Boolean).pop()
+        || project.path;
+    }, [availableWorktreesByProject, directory]),
+  );
+
+  const sessionMessages = useSessionMessages(sessionId ?? '', directory ?? undefined);
+  const { context: contextLimit } = useContextWindowLimits(sessionId, directory ?? undefined);
+
+  const contextUsage = React.useMemo(
+    () => computeContextUsage(sessionMessages, contextLimit),
+    [sessionMessages, contextLimit],
+  );
+
+  const lastReplyCacheHit = React.useMemo(() => computeLastReplyCacheHit(sessionMessages), [sessionMessages]);
+
+  const openContextSurface = useUIStore((state) => state.openContextSurface);
+  const openContextOverview = useUIStore((state) => state.openContextOverview);
+  const openContextPanelTab = useUIStore((state) => state.openContextPanelTab);
+  const openContext = React.useCallback(() => {
+    if (directory) openContextOverview(directory);
+  }, [directory, openContextOverview]);
+
+  const openSurface = React.useCallback(() => {
+    if (directory) openContextSurface(directory, 'git');
+  }, [directory, openContextSurface]);
+
+  const openChanges = React.useCallback(() => {
+    if (!directory) return;
+    openContextPanelTab(directory, { mode: 'diff', diffScope: 'working' });
+  }, [directory, openContextPanelTab]);
+
+  const changed = React.useMemo(() => {
+    if (worktreeCreationPending || awaitingPostBootstrapStatus) return null;
+    const files = gitStatus?.files ?? [];
+    if (files.length === 0) return null;
+    const stats = gitStatus?.diffStats;
+    let additions = 0;
+    let deletions = 0;
+    if (stats) {
+      for (const entry of [...Object.values(stats.staged ?? {}), ...Object.values(stats.working ?? {})]) {
+        additions += entry?.insertions ?? 0;
+        deletions += entry?.deletions ?? 0;
+      }
+    }
+    return { files: files.length, additions, deletions, hasStats: Boolean(stats) };
+  }, [gitStatus?.files, gitStatus?.diffStats, worktreeCreationPending, awaitingPostBootstrapStatus]);
+
+  const attentionReason = gitStatus?.attentionReason
+    ?? (gitStatus?.rebaseInProgress ? 'rebase' : null)
+    ?? (gitStatus?.mergeInProgress ? 'merge' : null);
+  const attentionLabel = attentionReason === 'merge' ? t('chat.workStatus.attention.merge')
+    : attentionReason === 'rebase' ? t('chat.workStatus.attention.rebase')
+      : attentionReason === 'cherry-pick' ? t('chat.workStatus.attention.cherryPick')
+        : attentionReason === 'revert' ? t('chat.workStatus.attention.revert')
+          : attentionReason === 'bisect' ? t('chat.workStatus.attention.bisect')
+            : null;
+
+  const usagePercent = contextUsage?.state === 'measured' ? contextUsage.percent : null;
+  const usageTokens = contextUsage?.state === 'measured'
+    ? `${formatContextTokens(contextUsage.totalTokens)}/${formatContextTokens(contextUsage.limit)}`
+    : null;
+  const usageTone = usagePercent === null ? null : resolveUsageTone(Math.round(usagePercent));
+  const meterColor = usageTone === 'critical' ? 'var(--status-error)'
+    : usageTone === 'warn' ? 'var(--status-warning)'
+      : 'var(--muted-foreground)';
+
+  const { totalCost, ownCost, subagentCost, subagentCount } = useSubagentCostRollup(sessionId);
+  const cost = totalCost !== null && totalCost > 0 ? totalCost : null;
+  const showCostBreakdown = cost !== null && subagentCount > 0 && subagentCost > 0;
+  const hasSession = showSession && (contextUsage !== null || cost !== null);
+  const hasRepository = showRepository && Boolean(branch || changed || attentionLabel);
+
+  useReportWorkStatusPresence('session-repository', hasSession || hasRepository);
+
+  return children({
+      session: hasSession ? (
+        <WorkStatusSection title={t('chat.workStatus.section.session')} icon="chat-4">
+          {contextUsage !== null ? (
+            <>
+              <WorkStatusRow
+                icon="donut-chart"
+                onClick={directory ? openContext : undefined}
+                ariaLabel={t('chat.workStatus.action.openContext')}
+                label={t('chat.workStatus.context.label')}
+                value={(
+                  <>
+                    <WorkStatusValue>
+                      {`${usagePercent !== null ? formatPercent(usagePercent) : UNKNOWN_PERCENT}${usageTokens !== null ? ` · ${usageTokens}` : ''}${cost !== null ? ` · ${formatCost(cost)}` : ''}`}
+                    </WorkStatusValue>
+                  </>
+                )}
+              />
+              <WorkStatusMeter percent={usagePercent ?? 0} color={meterColor} />
+              {contextUsage.state === 'compacted' ? (
+                <WorkStatusNote tooltip={t('contextUsage.compacted.description')}>{t('contextUsage.compacted.short')}</WorkStatusNote>
+              ) : null}
+              {showCostBreakdown ? (
+                <WorkStatusNote truncate>
+                  {t('chat.workStatus.cost.breakdown', {
+                    session: formatCost(ownCost),
+                    subagents: formatCost(subagentCost),
+                  })}
+                </WorkStatusNote>
+              ) : null}
+            </>
+          ) : null}
+          {lastReplyCacheHit !== null ? (
+            <WorkStatusRow
+              icon="database-2"
+              label={t('chat.workStatus.replyCacheHit')}
+              value={<WorkStatusValue>{`${lastReplyCacheHit.toFixed(1)}%`}</WorkStatusValue>}
+            />
+          ) : null}
+        </WorkStatusSection>
+      ) : null,
+
+      repository: hasRepository ? (
+        <WorkStatusSection
+          title={t('chat.workStatus.section.project')}
+          icon="folder"
+          subject={projectLabel}
+        >
+          {attentionLabel ? <WorkStatusCallout>{attentionLabel}</WorkStatusCallout> : null}
+
+          {branch ? (
+            <WorkStatusRow
+              icon="git-branch"
+              onClick={directory ? openSurface : undefined}
+              ariaLabel={t('chat.workStatus.action.openGit')}
+              label={branch}
+              labelDir="ltr"
+              value={(gitStatus?.ahead ?? 0) > 0 || (gitStatus?.behind ?? 0) > 0 ? (
+                <>
+                  {(gitStatus?.ahead ?? 0) > 0
+                    ? <WorkStatusValue tone="muted">{`↑${gitStatus?.ahead}`}</WorkStatusValue> : null}
+                  {(gitStatus?.behind ?? 0) > 0
+                    ? <WorkStatusValue tone="muted">{`↓${gitStatus?.behind}`}</WorkStatusValue> : null}
+                </>
+              ) : undefined}
+            />
+          ) : null}
+
+          {nestedRepoLabel ? (
+            <WorkStatusRow
+              icon="folder"
+              onClick={directory ? openSurface : undefined}
+              ariaLabel={t('chat.workStatus.action.openGit')}
+              label={nestedRepoLabel}
+              labelDir="ltr"
+              muted
+            />
+          ) : null}
+
+          {changed ? (
+            <WorkStatusRow
+              icon="file-edit"
+              onClick={directory ? openChanges : undefined}
+              ariaLabel={t('chat.workStatus.action.openChanges')}
+              label={changed.files === 1
+                ? t('chat.workStatus.git.changedFileSingle', { count: changed.files })
+                : t('chat.workStatus.git.changedFilePlural', { count: changed.files })}
+              value={changed.hasStats && (changed.additions > 0 || changed.deletions > 0) ? (
+                <DiffCount added={changed.additions} removed={changed.deletions} />
+              ) : undefined}
+            />
+          ) : null}
+
+        </WorkStatusSection>
+      ) : null,
+  });
+};

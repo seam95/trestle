@@ -1,0 +1,33 @@
+import { startAppearanceAutoSave } from '@/lib/appearanceAutoSave';
+import { applyPersistedDirectoryPreferences } from '@/lib/directoryPersistence';
+import { initializeLocale } from '@/lib/i18n';
+import { startModelPrefsAutoSave } from '@/lib/modelPrefsAutoSave';
+import { initializeAppearancePreferences, syncDesktopSettings } from '@/lib/persistence';
+
+type InitializeSharedPreferencesOptions = {
+  logLabel: string;
+  onAppearanceSettled?: () => void;
+};
+
+export const initializeSharedPreferences = ({
+  logLabel,
+  onAppearanceSettled,
+}: InitializeSharedPreferencesOptions): void => {
+  initializeLocale();
+
+  void initializeAppearancePreferences().then(() => {
+    void Promise.all([
+      syncDesktopSettings(),
+      applyPersistedDirectoryPreferences(),
+    ]).catch((err) => {
+      console.error(`${logLabel} settings init failed:`, err);
+    });
+
+    startAppearanceAutoSave();
+    startModelPrefsAutoSave();
+  }).catch((err) => {
+    console.error(`${logLabel} appearance init failed:`, err);
+  }).finally(() => {
+    onAppearanceSettled?.();
+  });
+};

@@ -1,0 +1,43 @@
+import { useProjectsStore } from '@/stores/useProjectsStore';
+import { useSessionUIStore } from '@/sync/session-ui-store';
+import { useConfigStore } from '../useConfigStore';
+import { normalizeConfigPath, toDirectoryKey } from './directories';
+import { normalizeOptionalString } from './selectionResolution';
+import { resolveProjectDirectory } from './worktreeProjects';
+
+export const getFallbackProjectDirectory = (): string | null => {
+    try {
+        const { projects, activeProjectId } = useProjectsStore.getState();
+        const active = activeProjectId
+            ? projects.find((project) => project.id === activeProjectId)
+            : null;
+        return normalizeConfigPath(active?.path ?? projects[0]?.path ?? null);
+    } catch {
+        return null;
+    }
+};
+
+type ProjectDefaults = { projectDefaultModel?: string; projectDefaultVariant?: string };
+
+export const isChatDraftOpen = (): boolean => {
+    const session = useSessionUIStore.getState();
+    return !session.currentSessionId && Boolean(session.newSessionDraft?.open) && session.newSessionDraft.target === 'chat';
+};
+
+export const getProjectDefaultsForConfigDirectory = (directory: string | null | undefined): ProjectDefaults => {
+    const configDirectory = normalizeConfigPath(directory);
+    if (!configDirectory) {
+        return {};
+    }
+    if (isChatDraftOpen() && toDirectoryKey(configDirectory) === useConfigStore.getState().activeDirectoryKey) return {};
+    return readProjectDefaults(configDirectory);
+};
+
+export const readProjectDefaults = (configDirectory: string): ProjectDefaults => {
+    const projectDirectory = resolveProjectDirectory(configDirectory);
+    const project = useProjectsStore.getState().projects.find((entry) => normalizeConfigPath(entry.path) === projectDirectory);
+    return {
+        projectDefaultModel: normalizeOptionalString(project?.defaultModel),
+        projectDefaultVariant: normalizeOptionalString(project?.defaultVariant),
+    };
+};

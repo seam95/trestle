@@ -1,0 +1,860 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { Window } from 'happy-dom';
+import React, { act } from 'react';
+import type { Root } from 'react-dom/client';
+
+import type {
+  HostPiSettings,
+  PackagesCatalogResult,
+  ProjectTrustSummary,
+  WireExtensionEntry,
+  WirePackageEntry,
+} from '@pialo/contracts';
+import { SUBAGENTS_PLUGIN_ID, SUBSESSIONS_PLUGIN_ID, TOOL_SEARCH_PLUGIN_ID } from '@pialo/contracts';
+
+const packageEntry = (overrides: Partial<WirePackageEntry>): WirePackageEntry => ({
+  source: 'npm:alpha',
+  scope: 'user',
+  enabled: true,
+  ...overrides,
+});
+
+const extension = (overrides: Partial<WireExtensionEntry>): WireExtensionEntry => ({
+  path: '/packages/alpha/dist/index.js',
+  tools: ['read'],
+  commands: ['build'],
+  ...overrides,
+});
+
+const catalogOf = (
+  packages: WirePackageEntry[],
+  extensions: WireExtensionEntry[] = [],
+  installFailures: PackagesCatalogResult['installFailures'] = [],
+): PackagesCatalogResult => ({
+  packages,
+  extensions,
+  skills: [],
+  prompts: [],
+  themes: [],
+  installFailures,
+});
+
+const trust = (overrides: Partial<ProjectTrustSummary> = {}): ProjectTrustSummary => ({
+  directory: '/repo/alpha',
+  piResourceTrust: 'granted',
+  trusted: true,
+  acknowledgedSkills: [],
+  pendingPiResources: [],
+  pendingAliasSkills: [],
+  deferred: false,
+  ...overrides,
+});
+
+const piSettings = (overrides: Partial<HostPiSettings> = {}): HostPiSettings => ({
+  transport: 'auto',
+  steeringMode: 'one-at-a-time',
+  followUpMode: 'one-at-a-time',
+  compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+  retry: { enabled: true, maxRetries: 3 },
+  modelThinkingLevels: {},
+  shellPath: null,
+  npmCommand: null,
+  codemodeEnabled: true,
+  ...overrides,
+});
+
+const userPackage = packageEntry({ source: 'npm:alpha', scope: 'user', enabled: true, installedPath: '/packages/alpha' });
+const projectPackage = packageEntry({ source: 'npm:beta', scope: 'project', enabled: false, installedPath: '/repo/alpha/packages/beta' });
+const fullCatalog = catalogOf(
+  [userPackage, projectPackage],
+  [
+    extension({ path: '/packages/alpha/dist/index.js', tools: ['read'], commands: ['build'] }),
+    extension({ path: '/repo/alpha/packages/beta/dist/index.js', tools: [], commands: [], error: 'failed to load' }),
+  ],
+);
+
+describe('PluginsPage', () => {
+  let dom: Window;
+  let root: Root | undefined;
+  const globals = new Map<string, PropertyDescriptor | undefined>();
+  const spies: Array<{ mockRestore: () => void }> = [];
+  let restoreStores = () => {};
+
+  beforeEach(() => {
+    dom = new Window({ url: 'http://localhost/' });
+    const values = {
+      window: dom,
+      document: dom.document,
+      navigator: dom.navigator,
+      localStorage: dom.localStorage,
+      Node: dom.Node,
+      Element: dom.Element,
+      HTMLElement: dom.HTMLElement,
+      HTMLInputElement: dom.HTMLInputElement,
+      HTMLSelectElement: dom.HTMLSelectElement,
+      Event: dom.Event,
+      CustomEvent: dom.CustomEvent,
+      MouseEvent: dom.MouseEvent,
+      PointerEvent: dom.PointerEvent,
+      MutationObserver: dom.MutationObserver,
+      ResizeObserver: dom.ResizeObserver,
+      getComputedStyle: dom.getComputedStyle.bind(dom),
+      requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+      cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+      IS_REACT_ACT_ENVIRONMENT: true,
+      fetch: async () => new Response('{}', { status: 404 }),
+    };
+    for (const [key, value] of Object.entries(values)) {
+      globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    }
+  });
+
+  afterEach(async () => {
+    const mounted = root;
+    if (mounted) await act(async () => { mounted.unmount(); });
+    root = undefined;
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    restoreStores();
+    const { reportSettingsSaveState } = await import('@/lib/persistence');
+    reportSettingsSaveState('saved');
+    await dom.happyDOM.close();
+    for (const [key, value] of globals) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    globals.clear();
+  });
+
+  const setup = async (options: {
+    directory?: string | null;
+    catalog?: PackagesCatalogResult;
+    summary?: ProjectTrustSummary;
+  } = {}) => {
+    const directory = options.directory === undefined ? '/repo/alpha' : options.directory;
+    const catalog = options.catalog ?? fullCatalog;
+    const { piClient } = await import('@/lib/pi/client');
+    const { useProjectsStore } = await import('@/stores/useProjectsStore');
+    const { useUIStore } = await import('@/stores/useUIStore');
+
+    const initialProjects = useProjectsStore.getState();
+    const initialUI = useUIStore.getState();
+    restoreStores = () => {
+      useProjectsStore.setState(initialProjects, true);
+      useUIStore.setState(initialUI, true);
+    };
+    useProjectsStore.setState({
+      projects: directory
+        ? [{ id: 'alpha', path: '/repo/alpha', label: 'Alpha' }, { id: 'beta', path: '/repo/beta', label: 'Beta' }]
+        : [],
+      activeProjectId: directory ? 'alpha' : null,
+    });
+    useUIStore.setState({ settingsProjectPath: directory, settingsProjectsSelectedId: 'alpha', settingsJumpRequest: null });
+
+    const listPackages = spyOn(piClient, 'listPackages').mockResolvedValue(catalog);
+    const setPackageEnabled = spyOn(piClient, 'setPackageEnabled').mockResolvedValue(catalog);
+    const setResourceEnabled = spyOn(piClient, 'setResourceEnabled').mockResolvedValue(catalog);
+    const installPackage = spyOn(piClient, 'installPackage').mockResolvedValue(catalog);
+    const removePackage = spyOn(piClient, 'removePackage').mockResolvedValue(catalog);
+    const updatePackage = spyOn(piClient, 'updatePackage').mockResolvedValue(catalog);
+    const projectTrustSummary = spyOn(piClient, 'projectTrustSummary').mockResolvedValue(options.summary ?? trust());
+    spies.push(listPackages, setPackageEnabled, setResourceEnabled, installPackage, removePackage, updatePackage, projectTrustSummary);
+    return { piClient, listPackages, setPackageEnabled, setResourceEnabled, installPackage, removePackage, updatePackage, projectTrustSummary };
+  };
+
+  const render = async () => {
+    const { createRoot } = await import('react-dom/client');
+    const { I18nProvider } = await import('@/lib/i18n');
+    const { ThemeSystemProvider } = await import('@/contexts/ThemeSystemContext');
+    const { PluginsPage } = await import('../PluginsPage');
+    const container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ThemeSystemProvider>
+          <I18nProvider>
+            <PluginsPage />
+          </I18nProvider>
+        </ThemeSystemProvider>,
+      );
+    });
+    return container;
+  };
+
+  const rerender = async () => {
+    const { I18nProvider } = await import('@/lib/i18n');
+    const { ThemeSystemProvider } = await import('@/contexts/ThemeSystemContext');
+    const { PluginsPage } = await import('../PluginsPage');
+    await act(async () => {
+      root?.render(
+        <ThemeSystemProvider>
+          <I18nProvider>
+            <PluginsPage />
+          </I18nProvider>
+        </ThemeSystemProvider>,
+      );
+    });
+  };
+
+  const settle = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  const button = (container: ParentNode, text: string): HTMLButtonElement => {
+    const found = Array.from(container.querySelectorAll('button')).find((entry) => entry.textContent?.trim() === text);
+    if (!found) throw new Error(`Missing button: ${text}`);
+    return found;
+  };
+
+  const openActions = async (container: ParentNode, source: string) => {
+    const trigger = container.querySelector<HTMLButtonElement>(`[aria-label="More actions for ${source}"]`);
+    if (!trigger) throw new Error(`Missing actions for ${source}`);
+    await act(async () => { trigger.click(); });
+    await settle();
+  };
+
+  const clickMenuItem = async (text: string) => {
+    const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+      .find((entry) => entry.textContent?.trim() === text);
+    if (!item) throw new Error(`Missing menu item: ${text}`);
+    await act(async () => { item.click(); });
+    await settle();
+  };
+
+  const builtinPlugin = (id: 'builtin:subagents' | 'builtin:subsessions', overrides: Partial<WireExtensionEntry> = {}) => extension({
+    path: id,
+    id,
+    tools: id === 'builtin:subagents' ? ['Agent', 'subagent_result'] : ['start_session'],
+    commands: [],
+    enabled: true,
+    activationState: 'enabled',
+    ...overrides,
+  });
+
+  const toolSearchPlugin = (overrides: Partial<WireExtensionEntry> = {}) => extension({
+    path: TOOL_SEARCH_PLUGIN_ID,
+    id: TOOL_SEARCH_PLUGIN_ID,
+    tools: ['tool_search'],
+    commands: [],
+    enabled: true,
+    ...overrides,
+  });
+
+  const builtinCatalog = (overrides: { subagents?: Partial<WireExtensionEntry>; subsessions?: Partial<WireExtensionEntry>; toolSearch?: Partial<WireExtensionEntry> } = {}) => catalogOf([], [
+    builtinPlugin(SUBAGENTS_PLUGIN_ID, overrides.subagents),
+    builtinPlugin(SUBSESSIONS_PLUGIN_ID, overrides.subsessions),
+    toolSearchPlugin(overrides.toolSearch),
+  ]);
+
+  const localPlugin = (overrides: Partial<WireExtensionEntry> = {}): WireExtensionEntry => extension({
+    path: '/home/me/.pi/agent/extensions/local.ts',
+    id: 'extension:/home/me/.pi/agent/extensions/local.ts',
+    scope: 'user',
+    enabled: true,
+    tools: ['local_tool'],
+    commands: [],
+    ...overrides,
+  });
+
+  const search = async (container: ParentNode, value: string) => {
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="Search plugins"]');
+    if (!input) throw new Error('Missing plugin search');
+    const setValue = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')?.set;
+    if (!setValue) throw new Error('Missing input value setter');
+    await act(async () => {
+      setValue.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  const switchFor = (container: ParentNode, label: string): HTMLButtonElement => {
+    const found = container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+    if (!found) throw new Error(`Missing switch: ${label}`);
+    return found;
+  };
+
+  const isDisabled = (element: HTMLElement): boolean => element.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+
+  test('shows all nine built-in plugins and user local plugins without a project', async () => {
+    await setup({ directory: null, catalog: catalogOf([], [...builtinCatalog().extensions, localPlugin()]) });
+    const container = await render();
+    await settle();
+
+    expect(container.querySelector('[aria-label="Switch project"]')).toBeNull();
+    for (const title of ['Subagents', 'Subsessions', 'Code Mode', 'Tool search', 'Project knowledge', 'Session todos', 'Page rendering', 'Scheduled tasks', 'Background commands']) {
+      expect(container.textContent).toContain(title);
+    }
+    expect(container.textContent).toContain('Built-in plugins');
+    expect(container.textContent).toContain('Installed plugins');
+    expect(container.textContent).toContain('local.ts');
+    expect(container.textContent).not.toContain('builtin:mcp');
+    expect(container.querySelector('[data-settings-item="plugins.builtin"]')).not.toBeNull();
+    expect(container.querySelector('[data-settings-item="plugins.codemode"]')).not.toBeNull();
+    expect(container.querySelector('[data-settings-item="plugins.subsessions.newTaskPrompt"]')).not.toBeNull();
+  });
+
+  test('routes each built-in switch to the store or host that owns it', async () => {
+    const client = await setup({ directory: null, catalog: builtinCatalog() });
+    const { usePiSettingsStore } = await import('@/stores/usePiSettingsStore');
+    const { useUIStore } = await import('@/stores/useUIStore');
+    const initialPi = usePiSettingsStore.getState();
+    const update = spyOn(usePiSettingsStore.getState(), 'update').mockResolvedValue(true);
+    spies.push(update);
+    const restoreUI = restoreStores;
+    restoreStores = () => {
+      restoreUI();
+      usePiSettingsStore.setState(initialPi, true);
+    };
+    usePiSettingsStore.setState({ settings: piSettings(), status: 'ready', error: null, saving: false, update });
+    const container = await render();
+    await settle();
+
+    for (const label of ['Enable tool search', 'Enable Code Mode', 'Enable project knowledge', 'Enable session todos', 'Enable page rendering', 'Enable scheduled tasks', 'Enable background commands']) {
+      await act(async () => { switchFor(container, label).click(); });
+      await settle();
+    }
+
+    expect(client.setResourceEnabled.mock.calls[0]?.[0]).toEqual({ id: TOOL_SEARCH_PLUGIN_ID, scope: 'user', directory: null, enabled: false });
+    expect(update).toHaveBeenCalled();
+    expect(update.mock.calls[0]).toEqual([{ codemodeEnabled: false }]);
+    const state = useUIStore.getState();
+    expect(state.agentKnowledgeToolEnabled).toBe(false);
+    expect(state.agentTodosToolEnabled).toBe(false);
+    expect(state.agentRenderToolEnabled).toBe(false);
+    expect(state.agentScheduleToolEnabled).toBe(false);
+    expect(state.agentBackgroundCommandsToolEnabled).toBe(false);
+  });
+
+  test('disables catalog-driven switches and hides the on-state while the catalog is missing', async () => {
+    const client = await setup({ directory: null, catalog: catalogOf([], []) });
+    client.listPackages.mockRejectedValue(new Error('offline'));
+    const container = await render();
+    await settle();
+
+    for (const label of ['Enable subagents', 'Enable subsessions', 'Enable tool search']) {
+      expect(isDisabled(switchFor(container, label))).toBe(true);
+    }
+    const subagentsCard = container.querySelector('[data-settings-item="plugins.subagents"]');
+    expect(subagentsCard).not.toBeNull();
+    expect(subagentsCard?.textContent).not.toContain('On');
+    expect(isDisabled(switchFor(container, 'Enable session todos'))).toBe(false);
+  });
+
+  test('shows applying and failed states with retry, and locks the embedded setting while subsessions are off', async () => {
+    const client = await setup({
+      directory: null,
+      catalog: builtinCatalog({ subagents: { enabled: false, activationState: 'failed' }, subsessions: { enabled: false, activationState: 'disabled' } }),
+    });
+    client.setResourceEnabled.mockResolvedValue(builtinCatalog({ subagents: { enabled: false, activationState: 'disabled' } }));
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('Failed');
+    expect(container.textContent).toContain('Off');
+    for (const option of ['Ask me', 'Keep it here', 'Start a new session']) {
+      expect(isDisabled(button(container, option))).toBe(true);
+    }
+    await act(async () => { button(container, 'Retry').click(); });
+    await settle();
+    expect(client.setResourceEnabled.mock.calls[0]?.[0]).toMatchObject({ id: SUBAGENTS_PLUGIN_ID, enabled: false, scope: 'user' });
+  });
+
+  test('keeps Code Mode honest through loading, a read failure and a save failure', async () => {
+    const client = await setup({ directory: null, catalog: builtinCatalog() });
+    const { usePiSettingsStore } = await import('@/stores/usePiSettingsStore');
+    const initialPi = usePiSettingsStore.getState();
+    const load = spyOn(usePiSettingsStore.getState(), 'load').mockResolvedValue(undefined);
+    spies.push(load);
+    const restoreUI = restoreStores;
+    restoreStores = () => {
+      restoreUI();
+      usePiSettingsStore.setState(initialPi, true);
+    };
+    usePiSettingsStore.setState({ settings: null, status: 'loading', error: null, saving: false, load });
+    const container = await render();
+    await settle();
+
+    expect(isDisabled(switchFor(container, 'Enable Code Mode'))).toBe(true);
+    expect(isDisabled(switchFor(container, 'Enable session todos'))).toBe(false);
+
+    await act(async () => { usePiSettingsStore.setState({ settings: null, status: 'error', error: 'settings.json is not valid JSON' }); });
+    expect(container.textContent).toContain('settings.json is not valid JSON');
+    expect(isDisabled(switchFor(container, 'Enable Code Mode'))).toBe(true);
+    await act(async () => { button(container, 'Retry').click(); });
+    expect(load).toHaveBeenCalledTimes(1);
+
+    await act(async () => { usePiSettingsStore.setState({ settings: piSettings({ codemodeEnabled: false }), status: 'ready', error: 'Could not save settings' }); });
+    expect(container.textContent).toContain('Could not save settings');
+    expect(container.textContent).not.toContain('Retry');
+    expect(isDisabled(switchFor(container, 'Enable Code Mode'))).toBe(false);
+    await act(async () => { switchFor(container, 'Enable tool search').click(); });
+    await settle();
+    expect(client.setResourceEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  test('opens agent roles and the project knowledge repository from the built-in cards', async () => {
+    await setup({ directory: '/repo/alpha', catalog: builtinCatalog() });
+    const { useUIStore } = await import('@/stores/useUIStore');
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'Manage agent roles').click(); });
+    expect(useUIStore.getState().settingsJumpRequest).toEqual({ page: 'agents', itemId: null });
+
+    await act(async () => { button(container, 'Project notes and plans directory').click(); });
+    expect(useUIStore.getState().settingsJumpRequest).toEqual({ page: 'projects', itemId: 'projects.notes-todos.repository' });
+    expect(useUIStore.getState().settingsProjectsSelectedId).toBe('alpha');
+  });
+
+  test('opens the projects page without an anchor when no project is open', async () => {
+    await setup({ directory: null, catalog: builtinCatalog() });
+    const { useUIStore } = await import('@/stores/useUIStore');
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'Project notes and plans directory').click(); });
+    expect(useUIStore.getState().settingsJumpRequest).toEqual({ page: 'projects', itemId: null });
+  });
+
+  test('counts and filters across both sections', async () => {
+    await setup();
+    const container = await render();
+    await settle();
+
+    expect(container.querySelector('[aria-label="Switch project"]')).toBeNull();
+    expect(button(container, 'All 11')).toBeDefined();
+    expect(button(container, 'Built-in 9')).toBeDefined();
+    expect(button(container, 'User 1')).toBeDefined();
+    expect(button(container, 'Project 1')).toBeDefined();
+
+    await act(async () => { button(container, 'Project 1').click(); });
+    expect(container.textContent).toContain('npm:beta');
+    expect(container.textContent).not.toContain('npm:alpha');
+    expect(container.textContent).not.toContain('Built-in plugins');
+
+    await act(async () => { button(container, 'Built-in 9').click(); });
+    expect(container.textContent).toContain('Subagents');
+    expect(container.textContent).not.toContain('npm:beta');
+
+    await act(async () => { button(container, 'All 11').click(); });
+    await search(container, 'beta');
+    expect(container.textContent).toContain('npm:beta');
+    expect(container.textContent).not.toContain('npm:alpha');
+    expect(container.textContent).not.toContain('Subagents');
+
+    await search(container, 'tool_search');
+    expect(container.textContent).toContain('Tool search');
+    expect(container.textContent).not.toContain('npm:beta');
+    expect(container.textContent).not.toContain('Subagents');
+  });
+
+  test('shows the scope empty state without quotes when a filter has no plugins', async () => {
+    await setup({ catalog: catalogOf([userPackage]) });
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'Project 0').click(); });
+    expect(container.textContent).toContain('No plugins are installed in this project.');
+    expect(container.textContent).not.toContain('""');
+    expect(container.textContent).not.toContain('Subagents');
+  });
+
+  test('shows the search empty state when the scope filter hides the only matching section', async () => {
+    await setup();
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'User 1').click(); });
+    await search(container, 'codemode');
+    expect(container.textContent).toContain('No plugins match "codemode".');
+    expect(container.querySelector('[aria-label="Enable Code Mode"]')).toBeNull();
+    expect(container.querySelector('[data-settings-item="plugins.builtin"]')).toBeNull();
+
+    await act(async () => { button(container, 'Built-in 9').click(); });
+    await search(container, 'npm:alpha');
+    expect(container.textContent).toContain('No plugins match "npm:alpha".');
+    expect(container.querySelector('[aria-label="Enable npm:alpha"]')).toBeNull();
+    expect(container.querySelector('[data-settings-item="plugins.builtin"]')).toBeNull();
+  });
+
+  test('shows one empty state when the search matches neither section', async () => {
+    await setup();
+    const container = await render();
+    await settle();
+
+    await search(container, 'zzz');
+    expect(container.textContent?.match(/No plugins match "zzz"\./g)).toHaveLength(1);
+    expect(container.textContent).not.toContain('Subagents');
+    expect(container.textContent).not.toContain('npm:alpha');
+  });
+
+  test('links package extensions by source and scope and keeps read-only locals locked', async () => {
+    await setup({
+      catalog: catalogOf(
+        [userPackage],
+        [
+          extension({ path: '/pkgs/alpha/index.js', scope: 'user', packageSource: 'npm:alpha', tools: ['pkg_tool'], commands: [] }),
+          localPlugin({ path: '/home/me/.pi/agent/extensions/locked.ts', id: 'extension:/home/me/.pi/agent/extensions/locked.ts', readOnly: true, enabled: false }),
+        ],
+      ),
+    });
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('1 tools');
+    expect(container.querySelectorAll('[dir="ltr"]')).toBeTruthy();
+    expect(container.textContent).not.toContain('/pkgs/alpha/index.js');
+    expect(container.textContent).toContain('locked.ts');
+    expect(container.textContent).toContain('Local');
+    expect(isDisabled(switchFor(container, 'Enable extension:/home/me/.pi/agent/extensions/locked.ts'))).toBe(true);
+  });
+
+  test('toggles a local plugin through its own scope', async () => {
+    const client = await setup({
+      catalog: catalogOf([], [
+        localPlugin(),
+        localPlugin({ path: '/repo/alpha/.pi/extensions/team.ts', id: 'extension:/repo/alpha/.pi/extensions/team.ts', scope: 'project', tools: [] }),
+      ]),
+    });
+    const container = await render();
+    await settle();
+
+    await act(async () => { switchFor(container, 'Enable extension:/home/me/.pi/agent/extensions/local.ts').click(); });
+    await settle();
+    await act(async () => { switchFor(container, 'Enable extension:/repo/alpha/.pi/extensions/team.ts').click(); });
+    await settle();
+
+    expect(client.setResourceEnabled.mock.calls.map((call) => call[0])).toEqual([
+      { id: 'extension:/home/me/.pi/agent/extensions/local.ts', scope: 'user', directory: '/repo/alpha', enabled: false },
+      { id: 'extension:/repo/alpha/.pi/extensions/team.ts', scope: 'project', directory: '/repo/alpha', enabled: false },
+    ]);
+  });
+
+  test('renders independent subagents and subsessions cards without a project', async () => {
+    const subagents = builtinPlugin('builtin:subagents');
+    const subsessions = builtinPlugin('builtin:subsessions');
+    await setup({ directory: null, catalog: catalogOf([], [subagents, subsessions]) });
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('Subagents');
+    expect(container.textContent).toContain('Subsessions');
+    expect(container.querySelector('[aria-label="Enable subagents"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Enable subsessions"]')).not.toBeNull();
+  });
+
+  test('toggles the built-in subagents plugin without a project', async () => {
+    const subagents = builtinPlugin('builtin:subagents');
+    const subsessions = builtinPlugin('builtin:subsessions');
+    const client = await setup({ directory: null, catalog: catalogOf([], [subagents, subsessions]) });
+    client.setResourceEnabled.mockResolvedValue(catalogOf([], [{
+      ...subagents,
+      enabled: false,
+      activationState: 'disabled',
+    }, subsessions]));
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('On');
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Enable subagents"]');
+    if (!toggle) throw new Error('Missing subagents switch');
+    await act(async () => { toggle.click(); });
+    await settle();
+
+    expect(client.setResourceEnabled.mock.calls[0]?.[0]).toEqual({
+      id: 'builtin:subagents',
+      scope: 'user',
+      directory: null,
+      enabled: false,
+    });
+    expect(container.textContent).toContain('Off');
+  });
+
+  test('toggles the built-in subsessions plugin independently', async () => {
+    const subagents = builtinPlugin('builtin:subagents');
+    const subsessions = builtinPlugin('builtin:subsessions');
+    const client = await setup({ directory: null, catalog: catalogOf([], [subagents, subsessions]) });
+    client.setResourceEnabled.mockResolvedValue(catalogOf([], [subagents, {
+      ...subsessions,
+      enabled: false,
+      activationState: 'disabled',
+    }]));
+    const container = await render();
+    await settle();
+
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Enable subsessions"]');
+    if (!toggle) throw new Error('Missing subsessions switch');
+    await act(async () => { toggle.click(); });
+    await settle();
+
+    expect(client.setResourceEnabled.mock.calls[0]?.[0]).toEqual({
+      id: 'builtin:subsessions',
+      scope: 'user',
+      directory: null,
+      enabled: false,
+    });
+  });
+
+  test('shows a failed subagents state without hiding the switch', async () => {
+    await setup({
+      directory: null,
+      catalog: catalogOf([], [extension({
+        path: 'builtin:subagents',
+        id: 'builtin:subagents',
+        tools: ['Agent', 'get_subagent_result'],
+        commands: [],
+        enabled: true,
+        activationState: 'failed',
+      })]),
+    });
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('Failed');
+    expect(container.querySelector('[aria-label="Enable subagents"]')).not.toBeNull();
+  });
+
+  test('refreshes applying state when the host publishes the final catalog state', async () => {
+    const subagents = extension({ path: 'builtin:subagents', id: 'builtin:subagents', enabled: false, activationState: 'applying' });
+    const client = await setup({ directory: null, catalog: catalogOf([], [subagents]) });
+    let publish: Parameters<typeof client.piClient.subscribePushes>[0] | undefined;
+    spies.push(spyOn(client.piClient, 'subscribePushes').mockImplementation((listener) => {
+      publish = listener;
+      return () => {};
+    }));
+    const container = await render();
+    expect(container.textContent).toContain('Applying');
+    client.listPackages.mockResolvedValue(catalogOf([], [{ ...subagents, activationState: 'disabled' }]));
+    await act(async () => { publish?.({ channel: 'catalog.changed', data: { scope: 'global', directory: null } }); });
+    expect(container.textContent).toContain('Off');
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Enable subagents"]');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.matches('[disabled], [aria-disabled="true"], [data-disabled]')).toBe(false);
+  });
+
+  test('retries the saved target after a reload failure', async () => {
+    const subagents = extension({ path: 'builtin:subagents', id: 'builtin:subagents', enabled: false, activationState: 'failed' });
+    const client = await setup({ directory: null, catalog: catalogOf([], [subagents]) });
+    client.setResourceEnabled.mockResolvedValue(catalogOf([], [{ ...subagents, activationState: 'disabled' }]));
+    const container = await render();
+    await act(async () => { button(container, 'Retry').click(); });
+    expect(client.setResourceEnabled.mock.calls[0]?.[0]).toMatchObject({ enabled: false, scope: 'user' });
+    expect(container.textContent).toContain('Off');
+  });
+
+  test('re-fetches the directory catalog after a package toggle', async () => {
+    const client = await setup();
+    client.setPackageEnabled.mockResolvedValue(catalogOf([userPackage], []));
+
+    const container = await render();
+    await settle();
+    expect(container.textContent).toContain('npm:beta');
+
+    const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Enable npm:alpha"]');
+    if (!toggle) throw new Error('Missing package switch');
+    await act(async () => { toggle.click(); });
+    await settle();
+
+    expect(client.setPackageEnabled).toHaveBeenCalledTimes(1);
+    expect(client.listPackages.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).toContain('npm:beta');
+    expect(container.textContent).toContain('/repo/alpha/packages/beta/dist/index.js');
+  });
+
+  test('surfaces install failures and extension errors at the top', async () => {
+    await setup({
+      catalog: catalogOf(
+        [userPackage],
+        [extension({ path: '/packages/broken/dist/index.js', tools: [], commands: [], error: 'cannot import' })],
+        [{ source: 'npm:broken', scope: 'project', message: 'network down' }],
+      ),
+    });
+    const container = await render();
+    await settle();
+
+    const attention = container.querySelector('[data-settings-item="plugins.packages"]');
+    expect(container.textContent).toContain('Needs attention');
+    expect(container.textContent).toContain('Installation failed for npm:broken');
+    expect(container.textContent).toContain('network down');
+    expect(container.textContent).toContain('Plugin failed to load');
+    expect(container.textContent).toContain('cannot import');
+    expect(attention).not.toBeNull();
+  });
+
+  test('groups enabled and disabled packages and links their extension capabilities', async () => {
+    await setup();
+    const container = await render();
+    await settle();
+
+    expect(container.textContent).toContain('Enabled');
+    expect(container.textContent).toContain('Disabled');
+    expect(container.textContent).toContain('1 tools');
+    expect(container.textContent).toContain('1 commands');
+    expect(container.textContent).not.toContain('/packages/alpha/dist/index.js');
+    expect(container.textContent).toContain('/repo/alpha/packages/beta/dist/index.js');
+  });
+
+  test('installs a package through the dialog', async () => {
+    const client = await setup();
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'Install plugin').click(); });
+    const scope = document.querySelector<HTMLElement>('#plugins-scope');
+    if (!scope) throw new Error('Missing install scope');
+    expect(button(scope, 'Project').getAttribute('aria-pressed')).toBe('true');
+
+    const source = document.querySelector<HTMLInputElement>('#plugins-source');
+    if (!source) throw new Error('Missing package source');
+    const setValue = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')?.set;
+    if (!setValue) throw new Error('Missing input value setter');
+    await act(async () => {
+      setValue.call(source, 'npm:gamma');
+      source.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button(document, 'Install').click(); });
+    await settle();
+    expect(client.installPackage.mock.calls[0]).toEqual(['project', '/repo/alpha', 'npm:gamma']);
+    expect(document.querySelector('#plugins-source')).toBeNull();
+  });
+
+  test('shows the host error inside the install dialog', async () => {
+    const client = await setup();
+    client.installPackage.mockRejectedValue(new Error('404 Not Found'));
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'Install plugin').click(); });
+    const source = document.querySelector<HTMLInputElement>('#plugins-source');
+    if (!source) throw new Error('Missing package source');
+    const setValue = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')?.set;
+    if (!setValue) throw new Error('Missing input value setter');
+    await act(async () => {
+      setValue.call(source, 'npm:missing');
+      source.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button(document, 'Install').click(); });
+    await settle();
+
+    const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).find((entry) => entry.textContent?.includes('Install plugin'));
+    expect(dialog?.textContent).toContain('404 Not Found');
+  });
+
+  test('disables project scope in the install dialog when no project is open', async () => {
+    const client = await setup({ directory: null });
+    const container = await render();
+    await settle();
+    expect(client.listPackages.mock.calls[0]).toEqual([undefined]);
+
+    await act(async () => { button(container, 'Install plugin').click(); });
+    const scope = document.querySelector<HTMLElement>('#plugins-scope');
+    if (!scope) throw new Error('Missing install scope');
+    expect(button(scope, 'User').getAttribute('aria-pressed')).toBe('true');
+    expect(button(scope, 'Project').disabled).toBe(true);
+    expect(document.body.textContent).toContain('No project is open, so the plugin is installed for the user.');
+  });
+
+  test('asks for confirmation before removing a configured package', async () => {
+    const client = await setup();
+    const container = await render();
+    await settle();
+
+    await openActions(container, 'npm:beta');
+    await clickMenuItem('Remove');
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('Remove npm:beta?');
+    if (!dialog) throw new Error('Missing remove dialog');
+    await act(async () => { button(dialog, 'Cancel').click(); });
+    expect(client.removePackage).toHaveBeenCalledTimes(0);
+
+    await openActions(container, 'npm:beta');
+    await clickMenuItem('Remove');
+    const confirmDialog = document.querySelector('[role="dialog"]');
+    const confirm = confirmDialog?.querySelector<HTMLButtonElement>('[data-slot="dialog-footer"] button:last-child');
+    if (!confirm) throw new Error('Missing confirm button');
+    await act(async () => { confirm.click(); });
+    await settle();
+    expect(client.removePackage.mock.calls[0]).toEqual(['project', '/repo/alpha', 'npm:beta']);
+  });
+
+  test('filters packages and extensions by scope and search', async () => {
+    await setup();
+    const container = await render();
+    await settle();
+
+    await act(async () => { button(container, 'User 1').click(); });
+    expect(container.textContent).toContain('npm:alpha');
+    expect(container.textContent).not.toContain('npm:beta');
+
+    await act(async () => { button(container, 'All 11').click(); });
+    const search = container.querySelector<HTMLInputElement>('input[placeholder="Search plugins"]');
+    if (!search) throw new Error('Missing package search');
+    const setValue = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')?.set;
+    if (!setValue) throw new Error('Missing input value setter');
+    await act(async () => {
+      setValue.call(search, 'beta');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('npm:beta');
+    expect(container.textContent).not.toContain('npm:alpha');
+    expect(container.textContent).not.toContain('/packages/alpha/dist/index.js');
+  });
+
+  test('ignores stale catalog responses after switching directories', async () => {
+    const client = await setup();
+    let resolveAlpha: (value: PackagesCatalogResult) => void = () => {};
+    const alpha = new Promise<PackagesCatalogResult>((resolve) => { resolveAlpha = resolve; });
+    client.listPackages.mockImplementation((directory?: string | null) => (
+      directory === '/repo/alpha'
+        ? alpha
+        : Promise.resolve(catalogOf([packageEntry({ source: 'npm:beta', scope: 'project' })]))
+    ));
+
+    const container = await render();
+    const { useUIStore } = await import('@/stores/useUIStore');
+    useUIStore.getState().setSettingsProjectPath('/repo/beta');
+    await rerender();
+    await settle();
+    expect(container.textContent).toContain('npm:beta');
+
+    await act(async () => {
+      resolveAlpha(catalogOf([packageEntry({ source: 'npm:alpha' })]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain('npm:alpha');
+  });
+
+  test('clears previous host catalog and ignores stale responses after switching runtime endpoint', async () => {
+    const { switchRuntimeEndpoint } = await import('@/lib/runtime-switch');
+    const client = await setup();
+    let resolveHostA: (value: PackagesCatalogResult) => void = () => {};
+    let callCount = 0;
+    client.listPackages.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<PackagesCatalogResult>((resolve) => { resolveHostA = resolve; });
+      }
+      return Promise.resolve(catalogOf([packageEntry({ source: 'npm:host-b-only', scope: 'user' })]));
+    });
+
+    const container = await render();
+    await act(async () => {
+      switchRuntimeEndpoint({ apiBaseUrl: 'http://127.0.0.1:4199', runtimeKey: 'host-b' });
+    });
+    await settle();
+    expect(container.textContent).toContain('npm:host-b-only');
+
+    await act(async () => {
+      resolveHostA(catalogOf([packageEntry({ source: 'npm:host-a-stale', scope: 'user' })]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('npm:host-b-only');
+    expect(container.textContent).not.toContain('npm:host-a-stale');
+  });
+});

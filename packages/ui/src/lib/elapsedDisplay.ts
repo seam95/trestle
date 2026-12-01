@@ -1,0 +1,1 @@
+export const ACTION_ELAPSED_SHOWN_MS = 10_000;

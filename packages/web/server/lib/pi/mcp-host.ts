@@ -1,0 +1,697 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import {
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  DefaultResourceLoader,
+  SessionManager,
+  createAgentSession,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionUIContext,
+  type ExtensionUIDialogOptions,
+  type InlineExtension,
+  type LoadedMcpConfig,
+  type McpServerEntry,
+  type ModelRuntime,
+  type ToolCallEvent,
+  type ToolCallEventResult,
+  type ToolResultEvent,
+  type ToolResultEventResult,
+} from '@earendil-works/pi-coding-agent';
+import type { Model } from '@earendil-works/pi-ai';
+import { TOOL_SEARCH_PLUGIN_ID, type McpScope, type McpTestServerResult, type ProviderLoginState, type WireJson } from '@pialo/contracts';
+import { validateMcpServerConfig } from '@earendil-works/pi-mcp';
+import {
+  McpAuthRequiredError,
+  McpClient,
+  McpHttpError,
+  McpTimeoutError,
+  StdioTransport,
+  StreamableHttpTransport,
+} from '@earendil-works/pi-mcp';
+
+import { isRecord, isString } from '../shared/object-guards.js';
+import { settleAllWithin, type BoundedSettleResult } from './bounded-settle.js';
+import { PiHostError } from './errors.js';
+import type { McpConfigRuntime } from './mcp-config.js';
+import { fingerprintMcpEntry, mcpTargetOf } from './mcp-config.js';
+import { normalizeDirectory } from './project-directory.js';
+import { createPiSettings } from './settings-view.js';
+import type { WebUiSessionContext } from './web-ui-context.js';
+
+const MCP_RESULT_LIMIT = 64 * 1024;
+const MCP_LOG_LIMIT = 8 * 1024 * 1024;
+const MCP_LOG_LINES = 200;
+const TOOL_SEARCH = 'tool_search';
+
+const MCP_RESOURCE_TOOLS: ReadonlySet<string> = new Set([
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+]);
+
+function isMcpTool(toolName: string): boolean {
+  return toolName.startsWith('mcp__') || MCP_RESOURCE_TOOLS.has(toolName);
+}
+
+function sanitizeMcpServerName(server: string): string {
+  return server.replace(/[^A-Za-z0-9_]/g, '_');
+}
+
+function serverOf(toolName: string): string {
+  const [, server = ''] = toolName.split('__');
+  return server;
+}
+
+function shortToolOf(toolName: string, server?: string): string {
+  if (server) {
+    const prefix = `mcp__${sanitizeMcpServerName(server)}__`;
+    if (toolName.startsWith(prefix)) return toolName.slice(prefix.length);
+  }
+  const parts = toolName.split('__');
+  return parts.length >= 3 ? parts.slice(2).join('__') : toolName;
+}
+
+function withDeferredExposure(config: Record<string, WireJson>) {
+  if (!isRecord(config) || config.exposure !== undefined) return config;
+  return { ...config, exposure: 'deferred' };
+}
+
+export function redactMcpText(value: string): string {
+  return value
+    .replace(/(authorization\s*[:=]\s*)(bearer\s+)?[^\s"',]+/gi, '$1[redacted]')
+    .replace(/((?:api[_-]?key|token|secret|client[_-]?secret)\s*[:=]\s*)"?[^"\s,]+"?/gi, '$1"[redacted]"')
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[redacted]')
+    .replace(/[A-Za-z0-9+/=]{512,}/g, '[redacted-base64]');
+}
+
+function truncateText(value: string): string {
+  if (value.length <= MCP_RESULT_LIMIT) return value;
+  return `${value.slice(0, MCP_RESULT_LIMIT)}\n\n[truncated ${value.length - MCP_RESULT_LIMIT} characters]`;
+}
+
+function trimValue(value: WireJson, depth = 0): WireJson {
+  if (depth > 8) return '[truncated: nesting limit]';
+  if (isString(value)) return truncateText(redactMcpText(value));
+  if (Array.isArray(value)) {
+    return value.map((entry) => trimValue(entry, depth + 1));
+  }
+  if (!isRecord(value)) return value;
+  if (value.type === 'image') {
+    const mimeType = isString(value.mimeType) ? value.mimeType : 'image';
+    return `[image omitted from the tool result: ${mimeType}]`;
+  }
+  const projected: Record<string, WireJson> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    projected[key] = trimValue(entry, depth + 1);
+  }
+  const serialized = JSON.stringify(projected);
+  if (serialized.length <= MCP_RESULT_LIMIT) return projected;
+  return { summary: truncateText(serialized) };
+}
+
+export interface McpHostDependencies {
+  config: McpConfigRuntime;
+  isProjectTrusted: (directory: string) => boolean;
+  isResourceEnabled?: (id: string, directory: string) => boolean;
+  toolCallDialog: (sessionId: string) => WebUiSessionContext['toolCallDialog'] | undefined;
+  publishStatus: (directory: string | null, snapshot: ReturnType<McpConfigRuntime['status']>) => void;
+  publishLogin: (state: ProviderLoginState, ownerClientKey: string) => void;
+  agentDir: string;
+  getGeneration: () => Promise<{ runtime: ModelRuntime }>;
+  log?: { warn: (message: string, error?: Error) => void };
+}
+
+export interface McpHost {
+  factories: (sessionId: string, directory: string) => InlineExtension[];
+  testServer: (input: {
+    scope: McpScope;
+    directory?: string | undefined;
+    name: string;
+    expectedFingerprint: string;
+  }) => Promise<McpTestServerResult>;
+  signIn: (directory: string | null | undefined, name: string, ownerClientKey: string) => Promise<{ started: boolean; loginId?: string }>;
+  signOut: (directory: string | null | undefined, name: string) => Promise<{ ok: true }>;
+  getServerLog: (name: string) => { lines: string[] };
+  redact: (value: string) => string;
+  replyPastedRedirectUrl: (loginId: string, value: string) => boolean;
+  cancelLoginFlows: (timeoutMs?: number) => Promise<BoundedSettleResult>;
+}
+
+interface SignInLock {
+  promise: Promise<void>;
+  cancel: () => void;
+}
+
+export interface McpLoginFlows {
+  begin: (name: string, cancel?: () => void) => () => void;
+  trackInput: (loginId: string, reply: (value: string | undefined) => void) => void;
+  releaseInput: (loginId: string) => void;
+  reply: (loginId: string, value: string) => boolean;
+  cancelAll: (timeoutMs: number) => Promise<BoundedSettleResult>;
+}
+
+export function createMcpLoginFlows(): McpLoginFlows {
+  const inputs = new Map<string, (value: string | undefined) => void>();
+  const runs = new Map<string, SignInLock>();
+  let stopping = false;
+
+  return {
+    begin: (name, cancel = () => {}) => {
+      if (stopping) throw new PiHostError('MCP_NOT_AVAILABLE', 'MCP sign-in is shutting down');
+      if (runs.has(name)) throw new PiHostError('MCP_SIGNIN_BUSY', `MCP sign-in already runs for ${name}`);
+      let release: () => void = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      runs.set(name, { promise, cancel });
+      return () => {
+        runs.delete(name);
+        release();
+      };
+    },
+    trackInput: (loginId, reply) => {
+      if (stopping) { reply(undefined); return; }
+      inputs.set(loginId, reply);
+    },
+    releaseInput: (loginId) => {
+      inputs.delete(loginId);
+    },
+    reply: (loginId, value) => {
+      const reply = inputs.get(loginId);
+      if (!reply) return false;
+      inputs.delete(loginId);
+      reply(value);
+      return true;
+    },
+    cancelAll: async (timeoutMs) => {
+      stopping = true;
+      const pending = [...runs.values()];
+      for (const reply of [...inputs.values()]) reply(undefined);
+      inputs.clear();
+      for (const run of pending) run.cancel();
+      return settleAllWithin(pending.map((run) => run.promise), timeoutMs);
+    },
+  };
+}
+
+function headlessUiContext(): ExtensionUIContext {
+  const noop = () => {};
+  return {
+    select: () => Promise.resolve(undefined),
+    confirm: () => Promise.resolve(false),
+    input: () => Promise.resolve(undefined),
+    editor: () => Promise.resolve(undefined),
+    notify: noop,
+    onTerminalInput: () => () => {},
+    setStatus: noop,
+    setWorkingMessage: noop,
+    setWorkingVisible: noop,
+    setWorkingIndicator: noop,
+    setHiddenThinkingLabel: noop,
+    setWidget: noop,
+    setFooter: noop,
+    setHeader: noop,
+    setTitle: noop,
+    // SAFETY: a headless session cannot show custom UI, so no value is ever produced.
+    custom: () => Promise.resolve(undefined as never),
+    pasteToEditor: noop,
+    setEditorText: noop,
+    getEditorText: () => '',
+    addAutocompleteProvider: noop,
+    setEditorComponent: noop,
+    getEditorComponent: () => undefined,
+    // SAFETY: the headless context never renders, so only the interface surface matters.
+    theme: {} as ExtensionUIContext['theme'],
+    getAllThemes: () => [],
+    getTheme: () => undefined,
+    setTheme: () => ({ success: false }),
+    getToolsExpanded: () => false,
+    setToolsExpanded: noop,
+  };
+}
+
+export function createMcpHost(dependencies: McpHostDependencies): McpHost {
+  const loginFlows = createMcpLoginFlows();
+  const agentDir = (): string => dependencies.agentDir;
+
+  const loadConfigFor = (directory: string): (ctx: ExtensionContext) => LoadedMcpConfig => () => {
+    const projectTrusted = dependencies.isProjectTrusted(directory);
+    const entries = dependencies.config.enabledEntries(directory, projectTrusted);
+    const servers: McpServerEntry[] = entries.map((entry) => {
+      const result = validateMcpServerConfig(
+        entry.name,
+        withDeferredExposure({ ...entry.config, enabled: true }),
+      );
+      if (result.kind === 'invalid') throw new PiHostError('MCP_CONFIG_INVALID', result.error);
+      return {
+        name: entry.name,
+        config: result.config,
+        source: entry.source,
+        scope: entry.scope === 'user' ? 'global' : 'project',
+      };
+    });
+    return {
+      servers,
+      autoEnableCodemode: false,
+      errors: [],
+    };
+  };
+
+  const createSessionHost = (
+    pi: ExtensionAPI,
+    sessionId: string,
+    directory: string,
+  ): void => {
+    const chatTools = new Set<string>();
+    let serverVersion = 0;
+    const refusalOf = (server: string): string | null => {
+      const current = dependencies.config.status(directory).servers.find((candidate) => candidate.name === server);
+      if (!current) return 'MCP server is not available';
+      if (!current.enabled) return 'MCP server is disabled';
+      return null;
+    };
+    const resolveServerName = (
+      toolName: string,
+      info: ReturnType<ExtensionAPI['getAllTools']>[number] | undefined,
+    ): string => {
+      const alias = info?.namespace?.aliases?.[0];
+      if (isString(alias) && alias.length > 0) return alias;
+      const candidates = dependencies.config.status(directory).servers
+        .map((candidate) => candidate.name)
+        .filter((name) => toolName.startsWith(`mcp__${sanitizeMcpServerName(name)}__`))
+        .sort((left, right) => right.length - left.length);
+      if (candidates[0] !== undefined) return candidates[0];
+      return serverOf(toolName);
+    };
+    const serverOfCall = (
+      event: ToolCallEvent,
+      info: ReturnType<ExtensionAPI['getAllTools']>[number] | undefined,
+    ): string => {
+      if (!MCP_RESOURCE_TOOLS.has(event.toolName)) return resolveServerName(event.toolName, info);
+      return isRecord(event.input) && isString(event.input.server) ? event.input.server : '';
+    };
+    pi.on('tool_call', async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | void> => {
+      if (!isMcpTool(event.toolName)) return;
+      const info = pi.getAllTools().find((tool) => tool.name === event.toolName);
+      const server = serverOfCall(event, info);
+      if (server === '') return;
+      const refusal = refusalOf(server);
+      if (refusal !== null) return { block: true, reason: refusal };
+      if (info?.annotations?.readOnlyHint === true) return;
+      const tool = shortToolOf(event.toolName, server);
+      if (chatTools.has(event.toolName)) return;
+      const entry = dependencies.config.entryOf(directory, server);
+      const target = entry ? mcpTargetOf(entry.config) : '';
+      if (entry && dependencies.config.isToolGranted(directory, server, target, tool)) return;
+      if (!ctx.hasUI) {
+        return { block: true, reason: 'MCP write tool requires interactive UI approval' };
+      }
+      const dialog = dependencies.toolCallDialog(sessionId);
+      if (!dialog) {
+        return { block: true, reason: 'MCP write tool requires interactive UI approval' };
+      }
+      const staticEntry = dependencies.config.hasStaticEntry(directory, server);
+      const options = staticEntry
+        ? ['Deny', 'Allow once', 'Allow in this chat', 'Always allow']
+        : ['Deny', 'Allow once', 'Allow in this chat'];
+      const approvalOptions: ExtensionUIDialogOptions = { timeout: 300_000 };
+      if (ctx.signal !== undefined) approvalOptions.signal = ctx.signal;
+      const version = serverVersion;
+      const choice = await dialog.selectForToolCall(
+        { toolCallId: event.toolCallId, toolInput: event.input },
+        `MCP tool ${event.toolName} wants to modify data. Allow it?`,
+        options,
+        approvalOptions,
+      );
+      if (serverVersion !== version) return { block: true, reason: 'MCP servers changed during approval' };
+      const refusedAfterApproval = refusalOf(server);
+      if (refusedAfterApproval !== null) return { block: true, reason: refusedAfterApproval };
+      if (choice === 'Allow once') return;
+      if (choice === 'Allow in this chat') {
+        chatTools.add(event.toolName);
+        return;
+      }
+      if (choice === 'Always allow' && entry) {
+        dependencies.config.grantTool(directory, server, target, tool);
+        dependencies.publishStatus(directory, dependencies.config.status(directory));
+        return;
+      }
+      return { block: true, reason: 'User denied MCP tool execution' };
+    });
+
+    pi.on('tool_result', (event: ToolResultEvent): ToolResultEventResult | void => {
+      if (!isMcpTool(event.toolName)) return;
+      const content = event.content.map((block) => {
+        if (block.type !== 'image') return block;
+        return { type: 'text' as const, text: `[image omitted from the MCP tool result: ${block.mimeType}]` };
+      });
+      const result: ToolResultEventResult = { content };
+      if (event.details !== undefined) {
+        // SAFETY: tool details are JSON values; the trimmer walks only JSON shapes.
+        result.details = trimValue(event.details as WireJson);
+      }
+      if (event.structuredContent !== undefined) {
+        // SAFETY: structured content is a JSON value; the trimmer walks only JSON shapes.
+        const structured = trimValue(event.structuredContent as WireJson);
+        if (structured !== undefined && structured !== null) {
+          // SAFETY: the trimmer returns JSON values for JSON input.
+          result.structuredContent = structured as NonNullable<ToolResultEventResult['structuredContent']>;
+        }
+      }
+      return result;
+    });
+
+    const ensureToolSearch = (): void => {
+      if (!(dependencies.isResourceEnabled?.(TOOL_SEARCH_PLUGIN_ID, directory) ?? true)) return;
+      if (!pi.getAllTools().some((tool) => tool.name === TOOL_SEARCH)) return;
+      const active = pi.getActiveTools();
+      if (active.includes(TOOL_SEARCH)) return;
+      const connected = dependencies.config.enabledEntries(directory, dependencies.isProjectTrusted(directory));
+      if (connected.length === 0) return;
+      pi.setActiveTools([...active, TOOL_SEARCH]);
+    };
+    pi.on('session_start', ensureToolSearch);
+    pi.on('mcp_servers_change', (event) => {
+      serverVersion += 1;
+      chatTools.clear();
+      const allTools = pi.getAllTools();
+      const reachable = event.servers.filter((server) => {
+        const prefix = `mcp__${sanitizeMcpServerName(server.name)}__`;
+        return allTools.some((tool) => (
+          tool.namespace?.aliases?.includes(server.name) === true
+          || tool.name.startsWith(prefix)
+        ));
+      });
+      dependencies.config.noteConnected(directory, reachable.map((server) => ({ name: server.name })));
+      ensureToolSearch();
+      dependencies.publishStatus(directory, dependencies.config.status(directory));
+    });
+  };
+
+  const factories = (sessionId: string, directory: string): InlineExtension[] => {
+    const extensions: InlineExtension[] = [];
+    extensions.push({
+      name: 'mcp',
+      builtin: true,
+      replaceable: true,
+      factory: createMcpExtension({
+        loadConfig: loadConfigFor(directory),
+        openUrl: (url) => {
+          const loginId = `mcplogin_${randomUUID()}`;
+          dependencies.publishLogin(
+            {
+              loginId,
+              provider: `mcp:${sessionId}`,
+              method: 'oauth',
+              status: 'pending',
+              authUrl: url,
+              message: 'Complete the MCP sign-in in your browser.',
+            },
+            '',
+          );
+        },
+      }),
+    });
+    if (dependencies.isResourceEnabled?.(TOOL_SEARCH_PLUGIN_ID, directory) ?? true) {
+      extensions.push({ name: 'tool-search', builtin: true, replaceable: true, factory: createToolSearchExtension() });
+    }
+    extensions.push({
+      name: 'codemode',
+      builtin: true,
+      replaceable: true,
+      factory: createCodemodeExtension(),
+    });
+    extensions.push({
+      name: 'pialo-mcp-session-host',
+      hidden: true,
+      factory: (pi: ExtensionAPI) => createSessionHost(pi, sessionId, directory),
+    });
+    return extensions;
+  };
+
+  const runCommand = async (
+    directory: string,
+    name: string,
+    command: 'login' | 'logout',
+    ownerClientKey: string,
+    loginId: string,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const generation = await dependencies.getGeneration();
+    signal.throwIfAborted();
+    const models: Model<string>[] = [...generation.runtime.getAvailableSnapshot()];
+    const model = models[0];
+    if (!model) throw new PiHostError('MCP_NOT_AVAILABLE', 'No model is available for the MCP sign-in session');
+    const settings = createPiSettings(directory, agentDir(), { projectTrusted: false, packages: 'none' });
+    let resolvePastedUrl: (value: string | undefined) => void = () => {};
+    const pastedUrl = new Promise<string | undefined>((resolve) => {
+      resolvePastedUrl = resolve;
+    });
+    loginFlows.trackInput(loginId, (value) => resolvePastedUrl(value));
+    const loader = new DefaultResourceLoader({
+      cwd: directory,
+      agentDir: agentDir(),
+      settingsManager: settings,
+      noSkills: true,
+      noExtensions: true,
+      extensionFactories: [
+        createMcpExtension({
+          loadConfig: loadConfigFor(directory),
+          openUrl: (url) => {
+            signal.throwIfAborted();
+            dependencies.publishLogin(
+              {
+                loginId,
+                provider: `mcp:${name}`,
+                method: 'oauth',
+                status: 'pending',
+                authUrl: url,
+                message: 'Complete the MCP sign-in in your browser. Paste the redirect URL here if the browser cannot reach this machine.',
+              },
+              ownerClientKey,
+            );
+          },
+        }),
+      ],
+    });
+    let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
+    let stoppingSession: Promise<void> | undefined;
+    const stopSession = () => {
+      if (!session || stoppingSession) return;
+      const probe = session;
+      stoppingSession = settleAllWithin([probe.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })], 1_000)
+        .then((outcome) => {
+          if (!outcome.settled || outcome.failed > 0) dependencies.log?.warn('MCP sign-in session shutdown did not settle');
+          probe.dispose();
+        });
+    };
+    try {
+      await loader.reload();
+      signal.throwIfAborted();
+      ({ session } = await createAgentSession({
+        cwd: directory,
+        sessionManager: SessionManager.inMemory(directory),
+        settingsManager: settings,
+        modelRuntime: generation.runtime,
+        model,
+        resourceLoader: loader,
+      }));
+      signal.throwIfAborted();
+      signal.addEventListener('abort', stopSession, { once: true });
+      const signInUi: ExtensionUIContext = {
+        ...headlessUiContext(),
+        input: (title, _placeholder, opts) => {
+          void title;
+          if (signal.aborted || opts?.signal?.aborted) return Promise.resolve(undefined);
+          return pastedUrl;
+        },
+      };
+      await session.bindExtensions({ mode: 'rpc', uiContext: signInUi });
+      signal.throwIfAborted();
+      if (session.extensionRunner.getCommand('mcp') === undefined) {
+        throw new PiHostError('MCP_NOT_AVAILABLE', 'The built-in MCP command is not available');
+      }
+      await session.prompt(`/mcp ${command} ${name}`);
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener('abort', stopSession);
+      loginFlows.releaseInput(loginId);
+      resolvePastedUrl(undefined);
+      stopSession();
+      await stoppingSession;
+    }
+  };
+
+  const withLock = async <Value>(name: string, run: (signal: AbortSignal) => Promise<Value>): Promise<Value> => {
+    const abort = new AbortController();
+    const release = loginFlows.begin(name, () => abort.abort());
+    try {
+      return await run(abort.signal);
+    } finally {
+      release();
+    }
+  };
+
+  const expandValue = (value: string): string =>
+    value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => process.env[name] ?? '');
+
+  const testServer = async (input: {
+    scope: McpScope;
+    directory?: string | undefined;
+    name: string;
+    expectedFingerprint: string;
+  }): Promise<McpTestServerResult> => {
+    const started = Date.now();
+    const directory = input.directory !== undefined ? normalizeDirectory(input.directory) : null;
+    const entry = input.scope === 'user' && directory === null
+      ? dependencies.config.userEntryOf(input.name)
+      : directory === null ? null : dependencies.config.entryOf(directory, input.name);
+    const fingerprint = entry ? fingerprintMcpEntry(entry.name, entry.config) : input.expectedFingerprint;
+    const failure = (status: McpTestServerResult['status'], error: string): McpTestServerResult => ({
+      scope: input.scope,
+      directory,
+      name: input.name,
+      fingerprint,
+      ok: false,
+      status,
+      durationMs: Date.now() - started,
+      toolCount: 0,
+      tools: [],
+      error: redactMcpText(error),
+    });
+
+    if (input.scope === 'project' && directory === null) return failure('failed', 'A project directory is required');
+    if (input.scope === 'project' && directory !== null && !dependencies.isProjectTrusted(directory)) {
+      return failure('failed', 'The project resources are not trusted');
+    }
+    if (!entry) return failure('failed', 'Unknown MCP server');
+    if (entry.scope !== input.scope) return failure('failed', 'Unknown MCP server for this scope');
+    if (fingerprint !== input.expectedFingerprint) return failure('failed', 'The server changed before the test');
+    const status = dependencies.config.status(directory).servers.find((server) => server.name === input.name);
+    if (!status?.enabled) return failure('failed', 'The server is disabled');
+
+    return withLock(input.name, async (signal) => {
+      const config = entry.config;
+      const cwd = directory ?? dependencies.agentDir;
+      const client = new McpClient({ name: 'pialo-probe', version: '0.1.2', requestTimeoutMs: 15_000 });
+      let timedOut = false;
+      let closing: Promise<void> | undefined;
+      const closeClient = (): Promise<void> => {
+        closing ??= client.close().catch(() => undefined);
+        return closing;
+      };
+      const onAbort = (): void => { void closeClient(); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        void closeClient();
+      }, 15_000);
+
+      try {
+        if (isString(config.url)) {
+          const headers: Record<string, string> = {};
+          if (isRecord(config.headers)) {
+            for (const [key, value] of Object.entries(config.headers)) {
+              if (isString(value)) headers[key] = expandValue(value);
+            }
+          }
+          await client.connect(new StreamableHttpTransport({ url: config.url, headers }));
+        } else if (isString(config.command)) {
+          const env: Record<string, string> = {};
+          if (isRecord(config.env)) {
+            for (const [key, value] of Object.entries(config.env)) {
+              if (isString(value)) env[key] = expandValue(value);
+            }
+          }
+          const args = Array.isArray(config.args) ? config.args.filter(isString) : [];
+          const commandCwd = isString(config.cwd) ? path.resolve(cwd, expandValue(config.cwd)) : cwd;
+          await client.connect(new StdioTransport({
+            command: expandValue(config.command),
+            args: args.map(expandValue),
+            cwd: commandCwd,
+            env,
+            stderr: 'pipe',
+          }));
+        } else {
+          return failure('failed', 'The server has no command or URL');
+        }
+        const tools = client.serverCapabilities?.tools ? await client.listTools() : [];
+        const names = tools.map((tool) => tool.name);
+        return {
+          scope: input.scope,
+          directory,
+          name: input.name,
+          fingerprint,
+          ok: true,
+          status: 'ok',
+          durationMs: Date.now() - started,
+          toolCount: names.length,
+          tools: names.slice(0, 64),
+        };
+      } catch (error) {
+        if (signal.aborted) return failure('failed', 'The probe was cancelled');
+        if (timedOut || error instanceof McpTimeoutError) return failure('timeout', 'The server did not answer within 15 seconds');
+        if (error instanceof McpAuthRequiredError || (error instanceof McpHttpError && error.status === 401)) {
+          return failure('needs-auth', 'The server requires sign-in');
+        }
+        return failure('failed', error instanceof Error ? error.message : String(error));
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        await closeClient();
+      }
+    });
+  };
+
+  return {
+    factories,
+    testServer,
+    signIn: async (directoryInput, name, ownerClientKey) => {
+      if (!directoryInput) throw new PiHostError('INVALID_PARAMS', 'MCP sign-in needs a directory');
+      const loginId = `mcplogin_${randomUUID()}`;
+      await withLock(name, (signal) => runCommand(directoryInput, name, 'login', ownerClientKey, loginId, signal));
+      return { started: true, loginId };
+    },
+    signOut: async (directoryInput, name) => {
+      if (!directoryInput) throw new PiHostError('INVALID_PARAMS', 'MCP sign-out needs a directory');
+      await withLock(name, (signal) => runCommand(directoryInput, name, 'logout', '', `mcplogin_${randomUUID()}`, signal));
+      return { ok: true };
+    },
+    replyPastedRedirectUrl: (loginId, value) => loginFlows.reply(loginId, value),
+    cancelLoginFlows: (timeoutMs = 2_000) => loginFlows.cancelAll(timeoutMs),
+    getServerLog: (name) => {
+      const base = path.join(agentDir(), 'mcp.log');
+      const files = [`${base}.1`, base];
+      let collected = '';
+      for (const file of files) {
+        try {
+          const info = fs.statSync(file);
+          const start = Math.max(0, info.size - MCP_LOG_LIMIT);
+          const length = info.size - start;
+          const buffer = Buffer.alloc(length);
+          const handle = fs.openSync(file, 'r');
+          try {
+            fs.readSync(handle, buffer, 0, length, start);
+          } finally {
+            fs.closeSync(handle);
+          }
+          collected += buffer.toString('utf8');
+        } catch {
+          continue;
+        }
+      }
+      const lines = collected
+        .split('\n')
+        .filter((line) => line.includes(`[${name}]`))
+        .slice(-MCP_LOG_LINES)
+        .map(redactMcpText);
+      return { lines };
+    },
+    redact: redactMcpText,
+  };
+}

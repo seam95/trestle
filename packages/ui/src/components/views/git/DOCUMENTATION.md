@@ -1,0 +1,111 @@
+# Git view controls
+
+## Ownership
+
+This module owns the local Git panel controls, branch comparison helpers,
+operation recovery presentation and history graph. The surrounding views compose
+these controls. Shared view lifecycles, repository selection and comparison
+scopes are documented in [`../DOCUMENTATION.md`](../DOCUMENTATION.md). Git
+execution and transfer contracts belong to the runtime APIs and
+`lib/gitOperationRecovery.ts`.
+
+## Invariants
+
+### Comparison references
+
+- A comparison base must resolve to an existing ref and must differ from the
+  current branch. A guessed `main` cannot make a comparison available by itself.
+- Remote branch matching compares the whole branch name after the remote
+  prefix. A suffix match would mistake `origin/feature/main` for `main`.
+- The repository default read from `remote/HEAD` has authority over conventional
+  branch-name guesses. It stays separate from the root worktree's current
+  branch hint because those inputs answer different questions.
+
+### Branch switching
+
+- A dirty branch switch requires an explicit commit-or-revert choice before
+  checkout, so local work cannot silently follow the switch or be lost. Cancel
+  leaves the working tree untouched; an empty commit message uses the commit
+  panel's generation pipeline.
+- Merge and rebase run against a resolved commit. Choosing a remote target
+  fetches that exact branch and resolves the updated tracking ref before integration.
+
+### Recovery and repository resolution
+
+- An unreadable repository shows Git's diagnostic and retry. Initialization is
+  unavailable because failure to read a repository does not establish its
+  absence. Home and disk roots also exclude initialization because a repository
+  there would cover every file.
+- A saved clone or repository transfer stays visible until it resolves. The
+  recovery card reserves its space for failures and unknown outcomes, and the
+  person can check or cancel it; the panel never repeats a transfer on its own.
+- Nested resolution keeps loading while a discovered repository awaits
+  selection or probing. An unsupported discovery runtime shows the plain
+  not-a-repository state because retry cannot provide the missing capability.
+- The repository picker includes a repository root even before its first
+  commit, so selecting a nested repository does not remove the route back.
+- Conflict resolution uses prompts from the repository's project even for a
+  temporary worktree. Failure to read those prompts leaves the dialog open
+  without opening a session or filling its input.
+
+### Graph search
+
+- A chosen branch or tag replaces the unfiltered `--all` history with that ref's history, and the lanes stay continuous. Content filters (text, author, path, date range, merge toggle) remove commits from the middle of that history, so the dialog draws a compact list instead of guessing lanes across gaps.
+- A filter that matches nothing shows an empty state with a clear action. A request that fails shows the failure and a retry, never the empty state.
+- 图谱使用服务端返回的续页位置追加提交。分支选项使用完整引用，菜单和触发器显示短名称。
+- 搜索高亮与结果使用同一组筛选条件。图谱显示提交者日期，日期筛选按用户所在时区的日界线查询。
+
+### Interaction and layout
+
+- Revert actions require confirmation because they sit beside staging actions
+  and an adjacent click must not discard work. Revert-all deduplicates paths
+  shared by staged and unstaged groups.
+- Prefetch starts at the first visible row, excluding overscan above the scroll
+  offset, so offscreen files cannot consume the visible-path budget.
+- Collapsed directory chains retain the deepest node's expansion key. A
+  directory path's trailing slash remains meaningful to its displayed name.
+- Mounted commit previews keep a live clock because the Git panel can remain
+  mounted for hours.
+- Integration cannot be cancelled or closed while its operation runs; its
+  dialog remains available to show progress.
+
+## Decisions
+
+### Why qualified remote bases and not bare local names
+
+The range API uses refs literally, so a bare base resolves to a remote-tracking
+copy before a local branch. Explicit `refs/heads/` choices stay local, and refs
+on other remotes are rejected because matching names can belong to different
+projects. The shared base-selection precedence remains documented in the parent.
+
+### Why a recovery card and not another progress indicator
+
+The initiating control already shows a running transfer. The card reserves its
+space for saved operations, failures and unknown outcomes, retaining the
+operation ID so the person can investigate outside the app.
+
+### Why a measured wrapper and not canvas intrinsic sizing
+
+The history graph measures a plain wrapper and absolutely insets its canvas.
+A canvas in flex flow contributes its default 150px intrinsic height and changes
+the commit row's height. Reused parent lanes keep their vertical passing segment
+through merge rows because dropping it breaks continuity between commits.
+
+### Why positioned virtual rows and not flow stacking
+
+Changed-file rows use their virtual offsets because variable-height flow rows
+can drift from the computed total height before measurement. Tree actions
+replace statistics on hover to keep row geometry stable; touch layouts show
+both because hover is unavailable.
+
+### Why retained input focus and not immediate form collapse
+
+The phone's commit form stays mounted while focused even after its draft clears,
+so typing cannot remove the field and keyboard. Commit input sizing runs in the
+layout phase against a reset baseline to avoid mount flicker.
+
+### Why visible identity failures and not hidden menu choices
+
+Ineligible identities stay listed with the transport mismatch that explains the
+choice. Identity and comparison menus scroll within their available popup height
+because a low trigger and a growing list cannot assume space below the form.

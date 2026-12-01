@@ -1,0 +1,752 @@
+{
+  "version": 1,
+  "fields": {
+    "themeId": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "useSystemTheme": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "themeVariant": {
+      "scope": "profile",
+      "derived": true
+    },
+    "lightThemeId": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "darkThemeId": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "locale": {
+      "scope": "profile"
+    },
+    "lastDirectory": {
+      "scope": "instance",
+      "adopt": "bootstrap-only"
+    },
+    "homeDirectory": {
+      "scope": "instance"
+    },
+    "serverUpdateChannel": {
+      "scope": "instance",
+      "surfaces": [
+        "web"
+      ]
+    },
+    "projects": {
+      "scope": "instance"
+    },
+    "activeProjectId": {
+      "scope": "instance",
+      "adopt": "bootstrap-only"
+    },
+    "securityScopedBookmarks": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "pinnedDirectories": {
+      "scope": "instance"
+    },
+    "desktopLanAccessEnabled": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopKeepAwakeEnabled": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopMinimizeToTrayEnabled": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopUpdateChannel": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopLinuxNativeFrame": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopUiPassword": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ],
+      "secret": true
+    },
+    "hasDesktopUiPassword": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ],
+      "computed": true
+    },
+    "desktopLanAccessActive": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ],
+      "computed": true
+    },
+    "desktopLanAccessBlockedReason": {
+      "scope": "instance",
+      "surfaces": [
+        "desktop"
+      ],
+      "computed": true
+    },
+    "skillCatalogs": {
+      "scope": "instance"
+    },
+    "defaultGitIdentityId": {
+      "scope": "instance"
+    },
+    "permissionAutoAccept": {
+      "scope": "instance"
+    },
+    "permissionDefaultMode": {
+      "scope": "instance",
+      "surfaces": [
+        "web",
+        "desktop",
+        "mobile"
+      ]
+    },
+    "agentControlToolEnabled": {
+      "scope": "instance"
+    },
+    "agentScheduleToolEnabled": {
+      "scope": "instance"
+    },
+    "agentNotifyToolEnabled": {
+      "scope": "instance"
+    },
+    "agentTerminalToolEnabled": {
+      "scope": "instance"
+    },
+    "agentRenderToolEnabled": {
+      "scope": "instance"
+    },
+    "agentBackgroundCommandsToolEnabled": {
+      "scope": "instance"
+    },
+    "subsessionNewTaskPrompt": {
+      "scope": "instance"
+    },
+    "agentKnowledgeToolEnabled": {
+      "scope": "instance"
+    },
+    "agentTodosToolEnabled": {
+      "scope": "instance"
+    },
+    "autoDeleteEnabled": {
+      "scope": "instance"
+    },
+    "autoDeleteAfterDays": {
+      "scope": "instance"
+    },
+    "terminalShell": {
+      "scope": "instance"
+    },
+    "terminalLoginShells": {
+      "scope": "instance"
+    },
+    "openInAppId": {
+      "scope": "instance"
+    },
+    "dictationEnabled": {
+      "scope": "profile"
+    },
+    "dictationAutoSend": {
+      "scope": "profile"
+    },
+    "sttProvider": {
+      "scope": "instance"
+    },
+    "sttServerUrl": {
+      "scope": "instance"
+    },
+    "sttEndpointPath": {
+      "scope": "instance"
+    },
+    "sttModel": {
+      "scope": "instance"
+    },
+    "sttLocalModel": {
+      "scope": "instance"
+    },
+    "sttLanguage": {
+      "scope": "profile"
+    },
+    "tunnelProvider": {
+      "scope": "instance"
+    },
+    "tunnelMode": {
+      "scope": "instance"
+    },
+    "tunnelHttpsPort": {
+      "scope": "instance"
+    },
+    "tunnelBootstrapTtlMs": {
+      "scope": "instance"
+    },
+    "tunnelSessionTtlMs": {
+      "scope": "instance"
+    },
+    "managedLocalTunnelConfigPath": {
+      "scope": "instance"
+    },
+    "managedRemoteTunnelHostname": {
+      "scope": "instance"
+    },
+    "managedRemoteTunnelToken": {
+      "scope": "instance",
+      "secret": true
+    },
+    "hasManagedRemoteTunnelToken": {
+      "scope": "instance",
+      "computed": true
+    },
+    "managedRemoteTunnelPresets": {
+      "scope": "instance"
+    },
+    "managedRemoteTunnelSelectedPresetId": {
+      "scope": "instance"
+    },
+    "managedRemoteTunnelPresetTokens": {
+      "scope": "instance",
+      "secret": true
+    },
+    "sidebarProjectDisplayMode": {
+      "scope": "profile"
+    },
+    "sidebarViewMode": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarListSessionGrouping": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarGrouping": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarKeepWorkInPlace": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarSessionBatchSize": {
+      "scope": "profile"
+    },
+    "sidebarProjectSortOrder": {
+      "scope": "profile"
+    },
+    "sidebarShowChatsSection": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarShowWorkSection": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarShowPinnedSection": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarDetailedZoneRows": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "sidebarWorktreeNameByBranch": {
+      "scope": "profile"
+    },
+    "sidebarSections": {
+      "scope": "profile"
+    },
+    "sidebarPinLists": {
+      "scope": "profile"
+    },
+    "sidebarHiddenSections": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "workStatusSectionOrder": {
+      "scope": "profile"
+    },
+    "workStatusSectionOrderExplicit": {
+      "scope": "profile"
+    },
+    "workStatusPanelEnabled": {
+      "scope": "profile"
+    },
+    "workStatusHiddenSections": {
+      "scope": "profile"
+    },
+    "workStatusHiddenSectionsExplicit": {
+      "scope": "profile"
+    },
+    "showReasoningTraces": {
+      "scope": "profile"
+    },
+    "expandReasoningWhileStreaming": {
+      "scope": "profile"
+    },
+    "showTextJustificationActivity": {
+      "scope": "profile"
+    },
+    "chatRenderMode": {
+      "scope": "profile"
+    },
+    "activityRenderMode": {
+      "scope": "profile"
+    },
+    "stickyUserHeader": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "chatWidth": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "wideChatLayoutEnabled": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "copyMessagesAsPlainText": {
+      "scope": "profile"
+    },
+    "toolJsonViewMode": {
+      "scope": "profile"
+    },
+    "diffLayoutPreference": {
+      "scope": "profile"
+    },
+    "diffWrapLines": {
+      "scope": "profile"
+    },
+    "diffHideWhitespace": {
+      "scope": "profile"
+    },
+    "directoryShowHidden": {
+      "scope": "profile"
+    },
+    "filesViewShowGitignored": {
+      "scope": "profile"
+    },
+    "fileEditorKeymap": {
+      "scope": "profile"
+    },
+    "fileEditorVimMappings": {
+      "scope": "profile"
+    },
+    "autoSaveEnabled": {
+      "scope": "profile"
+    },
+    "fileEditorWrapLines": {
+      "scope": "profile"
+    },
+    "terminalCloseOnExit": {
+      "scope": "profile",
+      "surfaces": [
+        "web",
+        "desktop",
+        "mobile"
+      ]
+    },
+    "terminalOpenOnProjectAction": {
+      "scope": "profile",
+      "surfaces": [
+        "web",
+        "desktop"
+      ]
+    },
+    "autoCreateWorktree": {
+      "scope": "profile"
+    },
+    "sessionTabsEnabled": {
+      "scope": "profile",
+      "surfaces": [
+        "web",
+        "desktop",
+        "vscode"
+      ]
+    },
+    "inputSpellcheckEnabled": {
+      "scope": "profile"
+    },
+    "enterToSend": {
+      "scope": "profile"
+    },
+    "enterToSendConfigured": {
+      "scope": "profile"
+    },
+    "mobileReturnKeySends": {
+      "scope": "profile"
+    },
+    "largeTextPasteBehavior": {
+      "scope": "profile"
+    },
+    "savePastedImagesAsFiles": {
+      "scope": "profile"
+    },
+    "followUpBehavior": {
+      "scope": "profile"
+    },
+    "queueModeEnabled": {
+      "scope": "profile"
+    },
+    "inputHistoryScope": {
+      "scope": "profile"
+    },
+    "inputHistoryLimit": {
+      "scope": "profile"
+    },
+    "draftStarters": {
+      "scope": "profile"
+    },
+    "draftStartersCraftGoalAdded": {
+      "scope": "profile"
+    },
+    "draftStartersScheduleTaskAdded": {
+      "scope": "profile"
+    },
+    "fontSize": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "uiFontSize": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "uiFont": {
+      "scope": "profile"
+    },
+    "monoFont": {
+      "scope": "profile"
+    },
+    "customUiFont": {
+      "scope": "profile"
+    },
+    "customMonoFont": {
+      "scope": "profile"
+    },
+    "uiFontWeight": {
+      "scope": "profile"
+    },
+    "padding": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "cornerRadius": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "shortcutOverrides": {
+      "scope": "profile"
+    },
+    "defaultModel": {
+      "scope": "profile"
+    },
+    "defaultVariant": {
+      "scope": "profile"
+    },
+    "accountSwitchProviders": {
+      "scope": "profile"
+    },
+    "zenModel": {
+      "scope": "profile"
+    },
+    "favoriteModels": {
+      "scope": "profile"
+    },
+    "hiddenModels": {
+      "scope": "profile"
+    },
+    "collapsedModelProviders": {
+      "scope": "profile"
+    },
+    "customProviderIcons": {
+      "scope": "profile"
+    },
+    "customProviderLogos": {
+      "scope": "profile"
+    },
+    "recentModels": {
+      "scope": "profile"
+    },
+    "lastSelectedModel": {
+      "scope": "profile"
+    },
+    "recentEfforts": {
+      "scope": "profile"
+    },
+    "lastUsedEfforts": {
+      "scope": "profile"
+    },
+    "providerOrder": {
+      "scope": "profile"
+    },
+    "summarizeLastMessage": {
+      "scope": "profile"
+    },
+    "summaryThreshold": {
+      "scope": "profile"
+    },
+    "summaryLength": {
+      "scope": "profile"
+    },
+    "maxLastMessageLength": {
+      "scope": "profile"
+    },
+    "codeFontSize": {
+      "scope": "profile",
+      "perSurface": true
+    },
+    "gitChangesViewMode": {
+      "scope": "profile"
+    },
+    "nativeNotificationsEnabled": {
+      "scope": "profile"
+    },
+    "notifyOnCompletion": {
+      "scope": "profile"
+    },
+    "notifyOnError": {
+      "scope": "profile"
+    },
+    "notifyOnQuestion": {
+      "scope": "profile"
+    },
+    "globalBehaviorPrompt": {
+      "scope": "profile"
+    },
+    "responseStyleEnabled": {
+      "scope": "profile"
+    },
+    "responseStylePreset": {
+      "scope": "profile"
+    },
+    "responseStyleCustomInstructions": {
+      "scope": "profile"
+    },
+    "pwaAppName": {
+      "scope": "instance",
+      "surfaces": [
+        "web"
+      ]
+    },
+    "pwaOrientation": {
+      "scope": "instance",
+      "surfaces": [
+        "web"
+      ]
+    },
+    "mobileKeyboardMode": {
+      "scope": "device",
+      "surfaces": [
+        "mobile"
+      ]
+    },
+    "inputBarOffset": {
+      "scope": "device",
+      "surfaces": [
+        "mobile",
+        "web"
+      ]
+    },
+    "theme": {
+      "scope": "device",
+      "local": true
+    },
+    "isSidebarOpen": {
+      "scope": "device",
+      "local": true
+    },
+    "sidebarFoldedForExpandedZone": {
+      "scope": "device",
+      "local": true
+    },
+    "sidebarWidth": {
+      "scope": "device",
+      "local": true
+    },
+    "contextPanelByDirectory": {
+      "scope": "device",
+      "local": true
+    },
+    "contextZoneSizes": {
+      "scope": "device",
+      "local": true
+    },
+    "contextZoneExpandedChatSizes": {
+      "scope": "device",
+      "local": true
+    },
+    "contextRailOrder": {
+      "scope": "device",
+      "local": true
+    },
+    "contextRailHiddenSurfaces": {
+      "scope": "device",
+      "local": true
+    },
+    "mobileWorkspaceTabOrder": {
+      "scope": "device",
+      "local": true
+    },
+    "mobileWorkspaceHiddenTabs": {
+      "scope": "device",
+      "local": true
+    },
+    "mobileWorkStatusHiddenSections": {
+      "scope": "device",
+      "local": true
+    },
+    "contextSurfaceZones": {
+      "scope": "device",
+      "local": true
+    },
+    "contextEditorTreeVisible": {
+      "scope": "device",
+      "local": true
+    },
+    "contextEditorVisible": {
+      "scope": "device",
+      "local": true
+    },
+    "contextEditorTreeWidth": {
+      "scope": "device",
+      "local": true
+    },
+    "workStatusExpandedSections": {
+      "scope": "device",
+      "local": true
+    },
+    "messageQueueExpanded": {
+      "scope": "device",
+      "local": true
+    },
+    "workStatusScrollTop": {
+      "scope": "device",
+      "local": true
+    },
+    "isSessionSwitcherOpen": {
+      "scope": "device",
+      "local": true
+    },
+    "sidebarSection": {
+      "scope": "device",
+      "local": true
+    },
+    "settingsPage": {
+      "scope": "device",
+      "local": true
+    },
+    "settingsHasOpenedOnce": {
+      "scope": "device",
+      "local": true
+    },
+    "settingsProjectsSelectedId": {
+      "scope": "device",
+      "local": true
+    },
+    "settingsRemoteInstancesSelectedId": {
+      "scope": "device",
+      "local": true
+    },
+    "isSessionCreateDialogOpen": {
+      "scope": "device",
+      "local": true
+    },
+    "autoDeleteLastRunAt": {
+      "scope": "device",
+      "local": true
+    },
+    "messageLimit": {
+      "scope": "device",
+      "local": true
+    },
+    "diffFileListMode": {
+      "scope": "device",
+      "local": true
+    },
+    "diffFileTreeWidth": {
+      "scope": "device",
+      "local": true
+    },
+    "mobileKeepScreenAwake": {
+      "scope": "device",
+      "local": true
+    },
+    "questionsInChat": {
+      "scope": "device",
+      "local": true
+    },
+    "desktopSplashColors": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopHosts": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopDefaultHostId": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopInstallId": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopLocalPort": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopSshInstances": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    },
+    "desktopWindowState": {
+      "scope": "instance",
+      "owner": "desktop-shell",
+      "surfaces": [
+        "desktop"
+      ]
+    }
+  }
+}
